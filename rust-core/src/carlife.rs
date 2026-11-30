@@ -201,6 +201,7 @@ pub struct ReceiverDisplay {
     // A prepared encoder can use preliminary values for INIT. Delay its one permitted
     // local reopen until the post-SETUP display selection has delivered both fields.
     pub confirmed: bool,
+    pub preserve_source_canvas: bool,
 }
 impl ReceiverDisplay {
     pub fn effective_fps(&self, requested: u32) -> u32 { self.max_fps.unwrap_or(requested).min(requested) }
@@ -447,7 +448,7 @@ impl CarLifeHub {
                 children.abort_all(); while children.join_next().await.is_some() {}
                 queue.lock().clear();
                 if let Some(mic) = config.microphone.as_ref() { mic.request(false); }
-                let _ = events_task.send(CarLifeEvent::Navigation(None));
+                let _ = events_task.send(CarLifeEvent::NavigationReset);
                 if stop.is_retired() {return;}
                 let mut evidence = protocol_progress.evidence();
                 evidence.video_sync = video_sync_received.as_ref().is_some_and(|ready| *ready.borrow());

@@ -6,6 +6,8 @@ import io.github.hypercar.iap2.Iap2EndpointGeneration
 import io.github.hypercar.iap2.Iap2Messages
 import io.github.hypercar.net.BluetoothHotspot
 import io.github.hypercar.net.CarWifiRequestIdentity
+import io.github.hypercar.net.CtrlInvitation
+import io.github.hypercar.net.CtrlInvitationInbox
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -20,6 +22,78 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarHotspotReconnectTest {
+    @Test fun firstReportKeepsAnAcknowledgedInviteOnlyForTheVerifiedHotspot() {
+        val peer = "10:11:22:33:44:55"
+        val network = "network-359"
+        val invitations = CtrlInvitationInbox<String, String, CtrlInvitation<String>> { _, _ -> }
+        val epoch = checkNotNull(invitations.select(network))
+        invitations.advertise(epoch)
+        invitations.addresses(epoch, setOf("local"))
+        val receipt = checkNotNull(invitations.accept(epoch))
+        assertTrue(invitations.beginAcknowledgement(receipt))
+        var credentialsCurrent = true
+        val invite = CtrlInvitation("172.16.0.1", 100, epoch, "receiver", peer) { credentialsCurrent }
+        invitations.acknowledge(receipt, "local", invite)
+        assertSame(invite, invitations.latest.get())
+        val live = CarWifiRequestIdentity("CAR-WIFI", "old-password", 2)
+        val report = CarPlayEndpoint(live.ssid, live.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = BluetoothHotspot.fromPeer(peer, live.ssid), wifiSecurityType = 2)
+        fun keeps(next: CarPlayEndpoint = report, bound: String = network, owner: String = peer,
+                  ssid: String = live.ssid, identity: CarWifiRequestIdentity? = live) =
+            CarHotspotReconnect.keepsAcknowledgedInvite(invite, bound, owner, ssid, next, identity)
+
+        assertTrue(keeps())
+        assertTrue(keeps(report.copy(wifiChannel = 157)))
+        assertTrue(keeps(identity = null)) // Android-managed hotspot with no app-owned request.
+        assertFalse(keeps(bound = "new-network"))
+        assertFalse(keeps(owner = "10:11:22:33:44:56"))
+        assertFalse(keeps(ssid = "other-ssid"))
+        assertFalse(keeps(report.copy(passphrase = "new-password")))
+        assertFalse(keeps(report.copy(wifiSecurityType = 4)))
+        credentialsCurrent = false
+        assertFalse(keeps())
+        credentialsCurrent = true
+        invitations.select("replacement-network")
+        assertFalse(keeps())
+    }
+
+    @Test fun aDeliveredCachedRequestMatchesOnlyTheSameCarsCompatibleCredentials() {
+        val peer = "10:11:22:33:44:55"
+        val cached = CarHotspotReconnect.Credentials("CAR-WIFI", "my-passphrase", 2)
+        val current = CarPlayEndpoint(cached.ssid, cached.passphrase, 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = BluetoothHotspot.fromPeer(peer, cached.ssid), wifiSecurityType = 2, wifiChannel = 157)
+        assertTrue(cached.matchesLiveReport(peer, current))
+        assertTrue(cached.matchesLiveReport(peer, current.copy(wifiChannel = 149)))
+        assertFalse(cached.matchesLiveReport(peer, current.copy(passphrase = "new-passphrase")))
+        assertFalse(cached.matchesLiveReport(peer, current.copy(wifiSecurityType = 4)))
+        assertFalse(cached.matchesLiveReport(peer,
+            current.copy(bluetoothHotspot = BluetoothHotspot.fromPeer("10:11:22:33:44:56", cached.ssid))))
+    }
+
+    @Test fun channelOnlyUpdateRetriesAnUnfinishedJoinForTheSameHotspot() {
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer("10:11:22:33:44:55", "CAR-WIFI"))
+        val old = CarPlayEndpoint(hotspot.ssid, "passphrase", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, wifiChannel = 149)
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        assertTrue(inbox.offer(old.copy(wifiChannel = 0)))
+        assertFalse(inbox.joinChannelChanged(old))
+        assertTrue(inbox.offer(old.copy(wifiChannel = 157)))
+        assertTrue(inbox.shouldRetryJoin(old, checkJoinChannel = true))
+        assertFalse(inbox.shouldRetryJoin(old))
+        assertFalse(inbox.joinChannelChanged(old.copy(wifiChannel = 157)))
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun wifiEventWakesEndpointWaitWithoutWaitingForThePollTick() = kotlinx.coroutines.test.runTest {
+        val inbox = CarHotspotReconnect.EndpointInbox(hasFreshCredentials = { it.passphrase != null })
+        val changes = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        changes.trySend(Unit).getOrThrow()
+        val start = testScheduler.currentTime
+        assertNull(inbox.receive(1_000, changes))
+        assertEquals(start, testScheduler.currentTime)
+        changes.close()
+    }
+
     @Test fun onlyAutomaticCacheRestoreGivesSavedSystemWifiAnAssociationWindow() {
         val edge = CarHotspotReconnect.AclTrigger.Edge("AA:BB:CC:DD:EE:01", 10_000)
         assertEquals(6_000L, CarHotspotReconnect.systemAutojoinWaitMillis(edge, 12_000, true))
@@ -197,6 +271,27 @@ class CarHotspotReconnectTest {
         assertFalse(inbox.canStopAfterWifiLoss(oldPassword, replacementAllowed = false) { oldRequestIsCurrent })
         assertTrue(inbox.canStopAfterWifiLoss(CarWifiRequestIdentity(hotspot.ssid, "new-passphrase"),
             replacementAllowed = true) { true })
+    }
+
+    @Test fun newCredentialsRevokeCtrlBeforeTheyCanBeTakenFromTheInbox() {
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, "CAR-WIFI"))
+        val proof = io.github.hypercar.net.CtrlNetworkProof<String>()
+        proof.select("network")
+        val revision = proof.revision()
+        assertTrue(proof.confirm("network", revision))
+        val oldTicket = proof.ticket("network")
+        val inbox = CarHotspotReconnect.EndpointInbox(
+            onFreshCredentialsEnqueued = { proof.revoke() },
+            hasFreshCredentials = { it.canRequestHotspot(hotspot) },
+        )
+        val old = CarPlayEndpoint(hotspot.ssid, "old-passphrase", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot)
+        val next = old.copy(passphrase = "new-passphrase")
+        assertTrue(inbox.offer(next))
+        assertFalse(proof.isCurrent(oldTicket))
+        assertEquals(next, inbox.poll())
+        assertNull(inbox.ctrlRevisionFor(old, proof::revision))
+        assertEquals(proof.revision(), inbox.ctrlRevisionFor(next, proof::revision))
     }
 
     @Test fun nativeAdoptionAndCredentialPublicationShareOneCommitLock() = runBlocking {
@@ -418,16 +513,19 @@ class CarHotspotReconnectTest {
         var committed = false
         assertFalse(inbox.offer(deferred) { committed = true })
         var releasedRoute: CarPlayEndpoint? = null
+        var retainedRoute: CarPlayEndpoint? = null
         repeat(20) { index ->
             assertFalse(inbox.offer(report.copy(airPlayPort = 7000 + index), onDeferredAddress = { releasedRoute = it }))
         }
-        assertFalse(inbox.offer(report, onDeferredAddress = { releasedRoute = it }) {
+        assertFalse(inbox.offer(report, onDeferredAddress = { releasedRoute = it }, onRetainedAddress = { retainedRoute = it }) {
             throw AssertionError("address-only report committed with the old credential")
         })
         assertSame(selected, inbox.awaitReplacementCredentials(lost, 12_000))
         assertSame(selected, inbox.newestCredentials(selected))
         assertFalse(committed)
         assertNull(releasedRoute)
+        assertEquals(deferred.ssid, retainedRoute?.ssid)
+        assertTrue(retainedRoute?.requiresMatchingAirplayCredentials == true)
         inbox.finishRecoveryJoin()
         assertTrue(committed)
 
@@ -440,6 +538,31 @@ class CarHotspotReconnectTest {
         val verified = checkNotNull(route.verifiedAirplayEndpoint(second.ssid, 12L, hasMatchingCredentials = true) { true })
         assertEquals(listOf("192.168.6.2"), verified.ipAddresses)
         assertEquals(12L, verified.verifiedAirplayNetworkHandle)
+    }
+
+    @Test fun newSocketsFirstAddressSurvivesRejectionOfTheOldSocketsDeferredCredentials() = kotlinx.coroutines.test.runTest {
+        val hotspot = checkNotNull(BluetoothHotspot.fromPeer(receiver, "CAR-WIFI"))
+        val old = io.github.hypercar.iap2.RfcommTransport(java.io.Closeable {})
+        val new = io.github.hypercar.iap2.RfcommTransport(java.io.Closeable {})
+        val selected = CarPlayEndpoint(hotspot.ssid, "selected-passphrase", 0, null, null, null, emptyList(), null,
+            bluetoothHotspot = hotspot, sourceGeneration = old.endpointGeneration())
+        val deferred = selected.copy(passphrase = "deferred-passphrase")
+        val route = selected.copy(passphrase = null, ipAddresses = listOf("192.168.6.2"), airPlayPort = 7300,
+            addressOnlyAirplayReport = true, sourceGeneration = new.endpointGeneration())
+        var now = 11_999L
+        val inbox = CarHotspotReconnect.EndpointInbox(nowMillis = { now }, hasFreshCredentials = { it.passphrase != null })
+        val lost = CarWifiRequestIdentity(hotspot.ssid, "lost-passphrase")
+        inbox.beginWifiRecovery(lost, 12_000)
+        assertTrue(inbox.offer(selected))
+        now = 12_001
+        assertFalse(inbox.offer(deferred) { throw AssertionError("retired deferred credentials were committed") })
+        assertTrue(inbox.offer(route))
+        assertSame(selected, inbox.awaitReplacementCredentials(lost, 12_000))
+        old.revokeEndpointPublication()
+        inbox.finishRecoveryJoin()
+        assertSame(selected, inbox.poll())
+        assertSame(route, inbox.poll())
+        assertNull(inbox.poll())
     }
 
     @Test fun verifiedAddressOnly4301KeepsItsOwnerWhileAnotherCredentialIsDeferred() = kotlinx.coroutines.test.runTest {

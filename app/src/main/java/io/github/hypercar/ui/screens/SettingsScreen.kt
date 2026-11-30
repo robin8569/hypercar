@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,10 +79,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.hypercar.carui.CarUiSettings
+import io.github.hypercar.headunit.ElectricVehicleProfile
 import io.github.hypercar.perm.AppPermissions
 import io.github.hypercar.session.HyperCarRepo
 import io.github.hypercar.settings.SettingsRevision
 import io.github.hypercar.settings.SettingsStore
+import io.github.hypercar.settings.ProjectionTarget
 import io.github.hypercar.shizuku.ShizukuState
 import io.github.hypercar.shizuku.ShizukuTools
 import io.github.hypercar.ui.components.CarBrandBadge
@@ -107,6 +110,7 @@ private val FpsOptions = listOf(30, 60)
 private enum class SettingsPage(val title: String) {
     Main("设置"),
     Car("我的车机"),
+    ElectricVehicle("电动车"),
     HeadUnitPicker("选择车机档案"),
     Display("画面与声音"),
     Permissions("权限与后台"),
@@ -114,7 +118,11 @@ private enum class SettingsPage(val title: String) {
     Appearance("主题与外观"),
     Developer("开发者菜单");
 
-    val parent: SettingsPage get() = Main
+    val parent: SettingsPage get() = when (this) {
+        ElectricVehicle -> HeadUnitPicker
+        HeadUnitPicker -> Car
+        else -> Main
+    }
 }
 
 /** Settings navigation changes presentation only; all writes keep their existing handlers. */
@@ -126,16 +134,28 @@ fun SettingsScreen(
     linkConnected: Boolean = false,
 ) {
     var pageName by rememberSaveable { mutableStateOf(SettingsPage.Main.name) }
+    var electricProfile by rememberSaveable { mutableStateOf(ElectricVehicleProfile.Yadea.name) }
+    val pickerState = rememberSaveableStateHolder()
     var showProjectionApps by rememberSaveable { mutableStateOf(false) }
     val developerMode = remember(SettingsRevision.value) { SettingsStore.developerModeEnabled }
     val showDeveloperMenu = remember(SettingsRevision.value) { SettingsStore.developerMenuVisible }
+    val target = remember(SettingsRevision.value) { SettingsStore.projectionTarget }
     val page = SettingsPage.entries.firstOrNull { it.name == pageName }
         ?.takeUnless { it == SettingsPage.Developer && !showDeveloperMenu } ?: SettingsPage.Main
     fun open(destination: SettingsPage) { pageName = destination.name }
     BackHandler(enabled = page != SettingsPage.Main && page != SettingsPage.HeadUnitPicker) { open(page.parent) }
 
     if (page == SettingsPage.HeadUnitPicker) {
-        HeadUnitPickerScreen(connected = linkConnected, modifier = modifier, onClose = { open(SettingsPage.Car) })
+        pickerState.SaveableStateProvider(SettingsPage.HeadUnitPicker.name) {
+            HeadUnitPickerScreen(connected = linkConnected, modifier = modifier,
+                onOpenElectricVehicle = {
+                    electricProfile = it.name
+                    open(SettingsPage.ElectricVehicle)
+                }, onClose = {
+                    pickerState.removeState(SettingsPage.HeadUnitPicker.name)
+                    open(SettingsPage.Car)
+                })
+        }
         return
     }
 
@@ -179,8 +199,13 @@ fun SettingsScreen(
                     }
                     SettingsPage.Car -> {
                         AutoConnectSection(startup)
-                        HeadUnitSection(connected = linkConnected, onOpenPicker = { open(SettingsPage.HeadUnitPicker) })
+                        HeadUnitSection(connected = linkConnected && target == ProjectionTarget.CarPlay,
+                            onOpenPicker = { open(SettingsPage.HeadUnitPicker) })
                         TargetCarSection()
+                    }
+                    SettingsPage.ElectricVehicle -> when (ElectricVehicleProfile.entries.firstOrNull { it.name == electricProfile }
+                        ?: ElectricVehicleProfile.Yadea) {
+                        ElectricVehicleProfile.Yadea -> ElectricVehicleSettings(target == ProjectionTarget.Yadea, linkConnected)
                     }
                     SettingsPage.Display -> {
                         CarSourceSection(startup, onRefreshSetup, connected = linkConnected,
@@ -729,6 +754,12 @@ private fun PermissionSettingsSection() {
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { version++ }
+    val carCallPermissions = remember(version) {
+        arrayOf(android.Manifest.permission.READ_PHONE_STATE, android.Manifest.permission.CALL_PHONE).filter {
+            context.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+    }
+    val carCallAccess = remember(version) { io.github.hypercar.iap2.Iap2InCallService.access(context) }
 
     val essentialsOk = missing.isEmpty()
     val missingNames = buildList {
@@ -815,6 +846,22 @@ private fun PermissionSettingsSection() {
                 label = "音乐卡片通知使用权",
                 value = if (io.github.hypercar.carui.MusicBridge.hasAccess(context)) "已授予" else "去设置",
                 onClick = { io.github.hypercar.carui.MusicBridge.openAccessSettings(context) },
+            )
+            InfoRow(
+                label = "宝马 ID8.5 车机拨号",
+                value = if (carCallAccess.canDial) "电话权限已授予" else "授权电话权限",
+                onClick = {
+                    if (carCallPermissions.isEmpty()) AppPermissions.openAppDetails(context)
+                    else launcher.launch(carCallPermissions.toTypedArray())
+                },
+            )
+            InfoRow(
+                label = "宝马 ID8.5 接听与挂断",
+                value = when {
+                    carCallAccess.canManage -> "Telecom 已授权"
+                    carCallAccess.manageOngoingCalls -> "需要电话状态权限"
+                    else -> "系统未提供控制授权"
+                },
             )
             InfoRow(
                 label = "系统权限页",
@@ -1632,6 +1679,9 @@ fun CarSourceSection(
                     SystemCarLifeSettingsShortcut(!connected)
                     SystemCarLifeCallAudioSwitch(!connected)
                 }
+                if (current == "car_ui" && SettingsStore.headUnitProfileId == "bmw_id85") {
+                    BmwSelfCallAudioSwitch(!connected)
+                }
                 if (!startup.carWithInstalled && current != "system_carlife") {
                     Text("未安装系统 CarWith，此选项不可用。", color = AmberWarning,
                         style = MaterialTheme.typography.bodySmall)
@@ -1655,6 +1705,9 @@ fun CarSourceSection(
             Text(if (compact) "地图与音乐界面，需要 Shizuku 已启动并授权。"
                 else "地图、音乐卡片与 Dock。必须先完成 Shizuku 安装、启动和授权。",
                 color = TextSecondary, style = MaterialTheme.typography.bodySmall)
+            if (current == "car_ui" && SettingsStore.headUnitProfileId == "bmw_id85") {
+                BmwSelfCallAudioSwitch(!connected)
+            }
             Spacer(Modifier.height(8.dp))
             if (startup.shizukuReady) {
                 CapsuleButton(if (current == "car_ui") "已选择自绘车机 UI" else "选择自绘车机 UI",
@@ -1763,6 +1816,21 @@ fun CarSourceSection(
 }
 
 @Composable
+private fun BmwSelfCallAudioSwitch(enabled: Boolean) {
+    var checked by remember { mutableStateOf(SettingsStore.bmwId85SelfCallAudio) }
+    SwitchRow(
+        title = "宝马 ID8.5 自绘通话（实验）",
+        subtitle = "使用车机扬声器和麦克风。需要 Shizuku 授权，下次连接生效。",
+        checked = checked,
+        onCheckedChange = {
+            SettingsStore.bmwId85SelfCallAudio = it
+            checked = it
+        },
+        enabled = enabled,
+    )
+}
+
+@Composable
 private fun SystemCarLifeCallAudioSwitch(enabled: Boolean) {
     var checked by remember { mutableStateOf(SettingsStore.systemCarLifeCallAudio) }
     SwitchRow(
@@ -1778,7 +1846,7 @@ private fun SystemCarLifeCallAudioSwitch(enabled: Boolean) {
 }
 
 @Composable
-private fun SystemCarLifeSettingsShortcut(enabled: Boolean) {
+internal fun SystemCarLifeSettingsShortcut(enabled: Boolean) {
     val context=LocalContext.current
     if (io.github.hypercar.session.StartupRequirements.systemCarLifePackage(context) == null) return
     CapsuleButton("打开手机车联", onClick = {
@@ -1788,7 +1856,7 @@ private fun SystemCarLifeSettingsShortcut(enabled: Boolean) {
 }
 
 @Composable
-private fun CarWithSettingsShortcut() {
+internal fun CarWithSettingsShortcut() {
     val ctx = LocalContext.current
     TextButton(onClick = {
         val intent = android.content.Intent().setClassName(

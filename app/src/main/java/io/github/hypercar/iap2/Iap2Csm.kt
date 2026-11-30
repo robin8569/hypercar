@@ -44,10 +44,26 @@ object Iap2Csm {
     /** 增量解析器：喂入任意分片的 CSM 字节流，弹出完整帧。 */
     class Parser {
         private var buffer = ByteArray(0)
+        private var receivedBytes = 0L
 
-        fun offer(chunk: ByteArray): List<Frame> {
+        internal val pendingFrameOffset: Long? get() =
+            (receivedBytes - buffer.size).takeIf { buffer.firstOrNull() == 0x40.toByte() }
+
+        internal val pendingMessageId: Int? get() =
+            if (buffer.size >= HEADER_BYTES) readU16(buffer, 4) else null
+
+        /** After [offer], a remaining start marker may still be missing part of its message ID. */
+        internal fun pendingMayBe(messageId: Int): Boolean = buffer.firstOrNull() == 0x40.toByte() &&
+            (buffer.size < 5 || buffer[4] == (messageId ushr 8).toByte()) &&
+            (buffer.size < HEADER_BYTES || buffer[5] == messageId.toByte())
+
+        fun offer(chunk: ByteArray): List<Frame> = buildList {
+            offerWithOffsets(chunk) { frame, _ -> add(frame) }
+        }
+
+        internal fun offerWithOffsets(chunk: ByteArray, onFrame: (Frame, Long) -> Unit) {
+            receivedBytes += chunk.size
             buffer += chunk
-            val frames = ArrayList<Frame>()
             while (true) {
                 val start = indexOfStart(buffer)
                 if (start < 0) {
@@ -64,10 +80,9 @@ object Iap2Csm {
                 }
                 if (buffer.size < length) break
                 val messageId = readU16(buffer, 4)
-                frames += Frame(messageId, buffer.copyOfRange(HEADER_BYTES, length))
+                onFrame(Frame(messageId, buffer.copyOfRange(HEADER_BYTES, length)), receivedBytes - buffer.size)
                 buffer = buffer.copyOfRange(length, buffer.size)
             }
-            return frames
         }
 
         private fun indexOfStart(bytes: ByteArray): Int {

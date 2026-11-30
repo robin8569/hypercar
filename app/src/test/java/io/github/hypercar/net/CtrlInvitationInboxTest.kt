@@ -4,8 +4,136 @@ import org.junit.Assert.*
 import org.junit.Test
 import io.github.hypercar.iap2.BmwCafeReservations
 import java.io.Closeable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class CtrlInvitationInboxTest {
+    @Test fun credentialRevocationRejectsTheOldAckBeforeItsFirstWrite() {
+        val gate = CtrlAckGate()
+        val old = gate.generation()
+        gate.revoke()
+        assertNull(gate.write(old, { true }) { error("revoked HTTP 200") })
+        assertNull(gate.write(gate.generation(), { false }) { error("lost Wi-Fi HTTP 200") })
+        assertEquals(3, gate.write(gate.generation(), { true }) { 3 })
+    }
+    @Test fun networkLossPublicationAndAckWriteAreSerialized() {
+        val gate = CtrlAckGate()
+        val listenerGeneration = gate.generation()
+        val recorded = CountDownLatch(1)
+        val finishPublication = CountDownLatch(1)
+        val writerWaiting = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val loss = pool.submit {
+                gate.publishRevocation({ true }) {
+                    recorded.countDown()
+                    assertTrue(finishPublication.await(2, TimeUnit.SECONDS))
+                }
+            }
+            assertTrue(recorded.await(2, TimeUnit.SECONDS))
+            val ack = pool.submit<Int?> {
+                writerWaiting.countDown()
+                gate.write(listenerGeneration, { true }) { error("revoked listener wrote HTTP 200") }
+            }
+            assertTrue(writerWaiting.await(2, TimeUnit.SECONDS))
+            assertFalse(ack.isDone)
+            finishPublication.countDown()
+            loss.get(2, TimeUnit.SECONDS)
+            assertNull(ack.get(2, TimeUnit.SECONDS))
+            assertEquals(3, gate.write(gate.generation(), { true }) { 3 })
+        } finally {
+            finishPublication.countDown()
+            pool.shutdownNow()
+        }
+    }
+    @Test fun replacingTheListenerOnTheSameNetworkRetiresItsOpenAcknowledgement() {
+        val inbox = CtrlInvitationInbox<String, String, String> { _, _ -> fail("retired invite published") }
+        val old = checkNotNull(inbox.select("wifi"))
+        val receipt = checkNotNull(inbox.accept(old))
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        val replacement = checkNotNull(inbox.select("wifi", replace = true))
+        assertFalse(inbox.awaitingAcknowledgement)
+        assertFalse(inbox.canAcknowledge(receipt))
+        assertNull(inbox.accept(old))
+        inbox.acknowledge(receipt, "local", "old")
+        assertTrue(inbox.beginAcknowledgement(checkNotNull(inbox.accept(replacement))))
+        inbox.finishAcknowledgement(receipt)
+        assertTrue(inbox.awaitingAcknowledgement)
+    }
+    @Test fun confirmationAfterTheRetryDeadlineCannotPublishBeforeTheNextPoll() {
+        var now = 100L
+        val requests = CtrlInvitationInbox<String, String, String>({ now }) { _, _ -> fail("late invitation published") }
+        val epoch = requests.select("A")!!
+        val receipt = requests.accept(epoch)!!
+        requests.advertise(epoch)
+        assertTrue(requests.beginAcknowledgement(receipt))
+        requests.acknowledge(receipt, "local", "waiting")
+        assertFalse(requests.retireConnectRequests(200L))
+        now = 201L
+        requests.addresses(epoch, setOf("local"))
+        assertNull(requests.latest.get())
+        assertTrue(requests.retireConnectRequests(200L))
+    }
+
+    @Test fun retryCannotDiscardAnAcknowledgedInvitationWaitingForAddressConfirmation() {
+        val epoch = inbox.select("A")!!
+        val receipt = inbox.accept(epoch)!!
+        assertTrue(inbox.beginAcknowledgement(receipt))
+        inbox.offer(receipt, "local", "confirmed after ACK")
+        inbox.finishAcknowledgement(receipt)
+        assertFalse(inbox.retireConnectRequests())
+        inbox.advertise(epoch)
+        inbox.addresses(epoch, setOf("local"))
+        assertEquals("confirmed after ACK", inbox.latest.get())
+    }
+
+    @Test fun manualRetryStopsWaitingForAnAcknowledgedInvitationAtItsDeadline() {
+        var now = 100L
+        val requests = CtrlInvitationInbox<String, String, String>({ now }) { _, _ -> fail("old invitation published") }
+        val epoch = requests.select("A")!!
+        val receipt = requests.accept(epoch)!!
+        assertTrue(requests.beginAcknowledgement(receipt))
+        requests.offer(receipt, "local", "not confirmed")
+        requests.finishAcknowledgement(receipt)
+        assertFalse(requests.retireConnectRequests(200L))
+        now = 200L
+        assertTrue(requests.retireConnectRequests(200L))
+        requests.advertise(epoch)
+        requests.addresses(epoch, setOf("local"))
+        assertNull(requests.latest.get())
+        assertFalse(requests.beginAcknowledgement(requests.accept(epoch)!!))
+    }
+
+    @Test fun additionalRequestsCannotExtendTheRetryDeadlineWhileAnAckIsFinishing() {
+        var now = 100L
+        val requests = CtrlInvitationInbox<String, String, String>({ now }) { _, _ -> }
+        val epoch = requests.select("A")!!
+        val first = requests.accept(epoch)!!
+        assertTrue(requests.beginAcknowledgement(first))
+        assertFalse(requests.retireConnectRequests(200L))
+        now = 200L
+        assertFalse(requests.beginAcknowledgement(requests.accept(epoch)!!))
+        assertTrue(requests.canAcknowledge(first))
+        requests.finishAcknowledgement(first)
+        assertTrue(requests.retireConnectRequests(300L))
+    }
+
+    @Test fun retryRetiresLateHeadersAndCannotTakeAnAlreadyAdmittedHttpSuccess() {
+        val epoch = inbox.select("A")!!
+        val admitted = inbox.accept(epoch)!!
+        val late = inbox.accept(epoch)!!
+        assertTrue(inbox.beginAcknowledgement(admitted))
+        assertFalse(inbox.retireConnectRequests())
+        inbox.select("B")
+        assertFalse(inbox.canAcknowledge(admitted))
+        assertFalse(inbox.retireConnectRequests())
+        inbox.finishAcknowledgement(admitted)
+        assertTrue(inbox.retireConnectRequests())
+        assertFalse(inbox.beginAcknowledgement(late))
+        assertFalse(inbox.beginAcknowledgement(inbox.accept(inbox.current!!)!!))
+    }
+
     private val events = mutableListOf<String>()
     private val inbox = CtrlInvitationInbox<String, String, String> { _, invite -> events += invite }
 
@@ -100,7 +228,7 @@ class CtrlInvitationInboxTest {
         val slots = BmwCafeReservations<Closeable>()
         val invited = mutableListOf<String>()
         val requests = CtrlInvitationInbox<String, String, String> { epoch, value ->
-            slots.retire(1, epoch::isCurrent)
+            slots.retire(1, currentInvite = epoch::isCurrent)
             invited += value
         }
         val a = requests.select("A")!!

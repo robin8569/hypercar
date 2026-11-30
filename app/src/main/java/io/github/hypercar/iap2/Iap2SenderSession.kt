@@ -38,8 +38,14 @@ interface Iap2LinkChannel {
         sendControl(bytes, awaitAck)
 
     val hasQueuedHudMessages: Boolean get() = false
-    fun queueHudMessage(bytes: ByteArray, messageId: Int, canStart: () -> Boolean, commitStart: (() -> Boolean)?): Boolean {
-        if (!canStart() || commitStart?.invoke() == false) return true
+    fun queueHudMessage(
+        bytes: ByteArray, messageId: Int, canStart: () -> Boolean, commitStart: (() -> Boolean)?,
+        onDiscarded: (() -> Unit)?,
+    ): Boolean {
+        if (!canStart() || commitStart?.invoke() == false) {
+            onDiscarded?.invoke()
+            return true
+        }
         val limit = peerMaxControlPayload() ?: bytes.size
         if (limit <= 0) return false
         var offset = 0
@@ -50,7 +56,7 @@ interface Iap2LinkChannel {
         }
         return true
     }
-    fun flushHudMessages() {}
+    fun flushHudMessages(allowHudStart: Boolean = true, discardUnstartedHud: Boolean = false) {}
 
     /** 取下一个控制载荷；空数组表示同一传输上的链路重建边界，null 表示超时或结束。 */
     fun recvControl(timeoutMillis: Long): ByteArray?
@@ -138,11 +144,17 @@ class Iap2SenderSession(
             }
         } == true
     },
+    private val receiverBluetoothName: String? = null,
 ) {
     private var parser = Iap2Csm.Parser()
+    private var pendingHudStopOffset: Long? = null
+    private var pendingHudStopDeadline = 0L
     private val media = Iap2MediaSession(log, onMediaKey)
     private val nowPlaying = Iap2NowPlayingSession(nowPlayingProvider, log)
-    private var navigation = RouteGuidanceSession(log)
+    private fun newNavigationSession() = RouteGuidanceSession(log = log,
+        receiverTripCache = if (profile.protocolProfileId.startsWith("bmw_"))
+            RouteGuidanceSession.ReceiverTripCache() else null)
+    private var navigation = newNavigationSession()
     private val callStateSource = context?.let { Iap2CallStateSource() }
     private val subscriptions = Iap2StatusSubscriptions(log = log, deviceName = deviceName,
         callState = { callStateSource?.snapshot() ?: Iap2CallSample.Unavailable },
@@ -255,6 +267,7 @@ class Iap2SenderSession(
 
         /** 保活期空闲轮询间隔：必须短于重探周期，否则「一个包都不来」时轮不到重探。 */
         const val IDLE_POLL_MILLIS = 1_000L
+        const val STOP_ROUTE_GUIDANCE = 0x5203
 
         /** 等不到热点凭据时的重探节奏：前 12 次 5s（覆盖上车点屏幕那一分钟），之后 30s。 */
         val POKE_INTERVAL_NANOS = 5_000_000_000L
@@ -342,8 +355,14 @@ class Iap2SenderSession(
         // ---- 识别 ----
         enterPhase("IDENTIFICATION")
         send(Iap2MessageIds.START_IDENTIFICATION)
-        val identFrame = expect(Iap2MessageIds.IDENTIFICATION_INFORMATION, deadline)
-        val initialIdentity = Iap2Messages.parseIdentification(identFrame.body)
+        var identFrame: Iap2Csm.Frame
+        var initialIdentity: Iap2Messages.Identification
+        while (true) {
+            identFrame = expect(Iap2MessageIds.IDENTIFICATION_INFORMATION, deadline)
+            initialIdentity = Iap2Messages.parseIdentification(identFrame.body)
+            if (profile.id != HeadUnitProfiles.BMW_ID85.id || identFrame.body.isNotEmpty() && initialIdentity.validMessageLists) break
+            log("MGU-REENTRY: ignored invalid initial identification bytes=${identFrame.body.size}")
+        }
         rememberAppsAuthenticationPolicy(initialIdentity)
         if (authFirst) log("MGU-AUTH: v1 identification ordinaryApps=${isBmwAppsOnly(initialIdentity)} wirelessCarPlay=${isCarPlayProfileB(initialIdentity)}")
         authenticatedAppsV1Early = authFirst
@@ -498,21 +517,29 @@ class Iap2SenderSession(
                 // 只占用本阶段预算，为 0x4300/0x4301 留出时间；4301 早到也立即结束等待。
                 val wifiDeadline = rescueDeadline(deadline, WIFI_EXCHANGE_BUDGET_MILLIS)
                 val credentialMessages = setOf(Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION, Iap2MessageIds.CARPLAY_START_SESSION)
+                var wifiConfiguration: Iap2Messages.WifiConfiguration? = null
+                fun awaitCredentials(until: Long) = expectAnyOrNull(credentialMessages, until) { frame ->
+                    if (frame.messageId != Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION) true
+                    else {
+                        wifiConfiguration = decodeWifiConfiguration(frame)
+                        wifiConfiguration != null
+                    }
+                }
                 fun stillExpectsLegacyWifi(): Boolean {
                     val latest = checkNotNull(peerIdentification)
                     return latest === wifiIdentity || (!waitsForCarPlayWindow() &&
                         ReceiverProfile.classifyWifiGen(latest.sendIds, latest.receiveIds) != ReceiverProfile.WifiGen.NEW)
                 }
-                var parsed = expectAnyOrNull(credentialMessages, rescueDeadline(wifiDeadline, WIFI_RESCUE_GREETING_MILLIS))
+                var parsed = awaitCredentials(rescueDeadline(wifiDeadline, WIFI_RESCUE_GREETING_MILLIS))
                 if (parsed == null && stillExpectsLegacyWifi()) {
                     sendDeviceStateGreetings(force = true)
                     log("iap2 0x5703 1.5s 未到——强制重发设备状态问候，继续等待")
-                    parsed = expectAnyOrNull(credentialMessages, rescueDeadline(wifiDeadline, WIFI_RESCUE_RETRY_MILLIS))
+                    parsed = awaitCredentials(rescueDeadline(wifiDeadline, WIFI_RESCUE_RETRY_MILLIS))
                 }
                 if (parsed == null && stillExpectsLegacyWifi()) {
                     send(Iap2MessageIds.REQUEST_ACCESSORY_WIFI_CONFIGURATION)
                     log("iap2 0x5702 重发一次（首次仅链路 ACK）")
-                    parsed = expectAnyOrNull(credentialMessages, wifiDeadline)
+                    parsed = awaitCredentials(wifiDeadline)
                 }
                 if (peerIdentification !== wifiIdentity && waitsForCarPlayWindow()) {
                     enterPhase("WAIT_CARPLAY_WINDOW")
@@ -530,14 +557,14 @@ class Iap2SenderSession(
                     log("iap2 0x4301 先到——立即转入端点处理，不再等待 0x5703")
                     null
                 } else {
-                    val wifiConfiguration = Iap2Messages.parseWifiConfiguration(parsed.body)
+                    val acceptedConfiguration = checkNotNull(wifiConfiguration)
                     log(
-                        "iap2 rx=0x5703 ssid=${wifiConfiguration.ssid} channel=${wifiConfiguration.channel} " +
-                            "security=${wifiConfiguration.securityType} " +
-                            "psk=${if (wifiConfiguration.passphrase.isEmpty()) "(空)" else "***"}",
+                        "iap2 rx=0x5703 ssid=${acceptedConfiguration.ssid} channel=${acceptedConfiguration.channel} " +
+                            "security=${acceptedConfiguration.securityType} " +
+                            "psk=${if (acceptedConfiguration.passphrase.isEmpty()) "(空)" else "***"}",
                     )
                     // 凭据即刻回调：上层据此绑车机网络 + mDNS，0x4301 到达前就能入网
-                    wifiConfiguration.takeIf { publishWifiConfiguration(it, null) }
+                    acceptedConfiguration.takeIf { publishWifiConfiguration(it, null) }
                 }
             }
 
@@ -578,7 +605,7 @@ class Iap2SenderSession(
 
         val endpoint =
             if (startSession != null) {
-                emitStartSession(startSession, phase1 = true)
+                emitStartSession(startSession, phase1 = true) ?: endpointOf(null, wifi ?: wifiFromExchange)
             } else {
                 // 不能断言「该车机不发」：Audi MMI 9310 声明会发、也确实发，只是晚到
                 // 2 分 35 秒（cardeck 2026-10-18 日志）。措辞保留「稍后可能补发」的预期。
@@ -750,7 +777,7 @@ class Iap2SenderSession(
             // 限流逻辑走，它要么被当成 keep-alive 只记长度，要么因与上一条同 ID 被
             // continue 掉——两种都等于丢弃（车机等 15 秒无人连入 AirPlay 就拆 RFCOMM）。
             when (frame.messageId) {
-                0x5200, 0x5203 -> navigation.handle(frame)
+                0x5200, STOP_ROUTE_GUIDANCE -> navigation.handle(frame)
                 Iap2MessageIds.CARPLAY_START_SESSION -> handleLateStartSession(frame)
                 Iap2MessageIds.ACCESSORY_WIFI_CONFIGURATION -> handleLateWifiConfiguration(frame)
                 Iap2MessageIds.EA_SESSION_STATUS -> handleEaSessionStatus(frame, phase1 = false)
@@ -856,8 +883,8 @@ class Iap2SenderSession(
         val id85 = profile.id == HeadUnitProfiles.BMW_ID85.id
         val acknowledgeBeforeApply = id85 || confirmsCredentialIdentification
         val ident = Iap2Messages.parseIdentification(frame.body)
-        if (id85 && (frame.body.isEmpty() || !ident.completeIdentification)) {
-            log("MGU-REENTRY: ignored incomplete identification update bytes=${frame.body.size}")
+        if (id85 && (frame.body.isEmpty() || !ident.validMessageLists)) {
+            log("MGU-REENTRY: ignored invalid identification update bytes=${frame.body.size}")
             return
         }
         if (confirmsCredentialIdentification && (frame.body.isEmpty() || !ident.validMessageLists)) {
@@ -956,6 +983,10 @@ class Iap2SenderSession(
 
     private fun applyIdentification(ident: Iap2Messages.Identification) {
         peerIdentification = ident
+        if (profile.id == io.github.hypercar.headunit.HeadUnitProfiles.TOYOTA_WILDLANDER_ID &&
+            receiverAddress != null && ToyotaLibraryIdentity.confirms(ident, receiverBluetoothName)) {
+            endpointGeneration.confirmWildlander(receiverAddress)
+        }
         navigation.declareReceiveSupport(ident)
         subscriptions.identify(ident.model, ident.manufacturer)
         media.identify(ident.hidComponents)
@@ -997,7 +1028,8 @@ class Iap2SenderSession(
     }
 
     /** 保活期收到 0x4301：解析成端点回调（重复到达也回调，上层自行忽略冗余）。 */
-    private fun handleLateStartSession(frame: Iap2Csm.Frame) {        val endpoint = emitStartSession(frame, phase1 = false)
+    private fun handleLateStartSession(frame: Iap2Csm.Frame) {
+        val endpoint = emitStartSession(frame, phase1 = false) ?: return
         if (endpoint.ssid.isNullOrEmpty()) {
             log("iap2 rx=0x4301（晚到）——无线组与缓存里都没有 SSID，仍回调端点交上层处理")
         }
@@ -1005,7 +1037,7 @@ class Iap2SenderSession(
 
     /** 保活期车机重发 0x5703：更新缓存并回调（入网状态可能已变化）。 */
     private fun handleLateWifiConfiguration(frame: Iap2Csm.Frame) {
-        val parsed = Iap2Messages.parseWifiConfiguration(frame.body)
+        val parsed = decodeWifiConfiguration(frame) ?: return
         log(
             "iap2 rx=0x5703 phase=$phaseName ssid=${parsed.ssid} channel=${parsed.channel} " +
                 "psk=${if (parsed.passphrase.isEmpty()) "(空)" else "***"}",
@@ -1013,15 +1045,20 @@ class Iap2SenderSession(
         publishWifiConfiguration(parsed, lastStartSession)
     }
 
+    private fun decodeWifiConfiguration(frame: Iap2Csm.Frame): Iap2Messages.WifiConfiguration? =
+        Iap2Messages.parseWifiConfiguration(frame.body).also {
+            if (it == null) log("iap2 rx=0x5703 ignored: malformed or conflicting credentials bytes=${frame.body.size}")
+        }
+
     private fun publishWifiConfiguration(configuration: Iap2Messages.WifiConfiguration, start: Iap2Messages.StartSession?): Boolean =
         publishEndpoint {
             if (channel.linkGeneration != linkGeneration) return@publishEndpoint null
             if (wifiHistory.isRetiredRecoveryCredential(configuration.ssid, configuration.passphrase,
                     configuration.securityType)) return@publishEndpoint null
             val sameHotspot = wifi?.let {
-                it.ssid == configuration.ssid && it.passphrase == configuration.passphrase &&
+                it.matchesCredentials(configuration) &&
                     !wifiHistory.isRetiredRecoveryCredential(it.ssid, it.passphrase, it.securityType)
-            } != false
+            } == true
             val endpoint = endpointOf(start.takeIf { sameHotspot }, configuration).copy(densoOutbackWifi = densoOutback)
             val remember = { wifiHistory.remember(configuration) }
             Iap2EndpointUpdate(endpoint, { remember() }) {
@@ -1041,9 +1078,13 @@ class Iap2SenderSession(
     private fun emitStartSession(
         frame: Iap2Csm.Frame,
         phase1: Boolean,
-    ): CarPlayEndpoint {
+    ): CarPlayEndpoint? {
         logStartSessionRaw(frame)
         val parsed = Iap2Messages.parseStartSession(frame.body)
+        if (parsed == null) {
+            log("iap2 rx=0x4301 ignored: incomplete TLVs or conflicting endpoint fields")
+            return null
+        }
         val previous = lastStartSession
         val previousWifi = wifi
         var replayedPassword = false
@@ -1524,6 +1565,7 @@ class Iap2SenderSession(
     private fun expectAnyOrNull(
         messageIds: Set<Int>,
         deadlineNanos: Long,
+        acceptFrame: (Iap2Csm.Frame) -> Boolean = { true },
     ): Iap2Csm.Frame? {
         ensureActive("等待控制消息")
         val waitStarted = nanoTime()
@@ -1546,6 +1588,7 @@ class Iap2SenderSession(
                 handleLateWifiConfiguration(pending)
                 continue
             }
+            if (!acceptFrame(pending)) continue
             log("MATCH phase=$phaseName id=0x${pending.messageId.toString(16)} source=pending")
             return pending
         }
@@ -1576,6 +1619,7 @@ class Iap2SenderSession(
                 continue
             }
             if (frame.messageId in messageIds) {
+                if (!acceptFrame(frame)) continue
                 log("MATCH phase=$phaseName id=0x${frame.messageId.toString(16)} elapsed=${(nanoTime() - waitStarted) / 1_000_000L}ms")
                 return frame
             }
@@ -1696,6 +1740,8 @@ class Iap2SenderSession(
 
     private fun resetBusinessLink() {
         parser = Iap2Csm.Parser()
+        pendingHudStopOffset = null
+        pendingHudStopDeadline = 0L
         receivedFrames.clear()
         pendingFrames.clear()
         deferredBmwIdentifications.clear()
@@ -1718,7 +1764,7 @@ class Iap2SenderSession(
         media.reset()
         nowPlaying.reset()
         subscriptions.reset()
-        navigation = RouteGuidanceSession(log)
+        navigation = newNavigationSession()
         log("iap2 LINK DETECT restart: 清除旧控制会话及订阅，等待同一 RFCOMM 上重新协商")
     }
 
@@ -1729,15 +1775,28 @@ class Iap2SenderSession(
             val enabled = navigationEnabled()
             val cue = navigationCue()
             navigation.refreshLaneSource(enabled, cue)
-            if (!channel.hasQueuedHudMessages) navigation.queuedUpdates(now, enabled, cue).forEach {
+            val stopPrefix = parser.pendingFrameOffset?.takeIf { parser.pendingMayBe(STOP_ROUTE_GUIDANCE) }
+            if (pendingHudStopOffset != stopPrefix) {
+                pendingHudStopOffset = stopPrefix
+                pendingHudStopDeadline = now + Iap2LinkEngine.RFCOMM_HUD_FRAGMENT_GRACE_MILLIS
+            }
+            val stopIdentified = parser.pendingMessageId == STOP_ROUTE_GUIDANCE
+            val fragmentExpired = now >= pendingHudStopDeadline
+            // An ambiguous prefix gets a fixed grace period. An identified STOP must be
+            // parsed in order before any unstarted HUD message can use the subscription.
+            val allowHudStart = stopPrefix == null || (!stopIdentified && fragmentExpired)
+            if (allowHudStart && !channel.hasQueuedHudMessages) navigation.queuedUpdates(now, enabled, cue, liveCue = {
+                val current = navigationEnabled()
+                current to if (current) navigationCue() else null
+            }).forEach {
                 val frame = it.frame
                 if (!channel.queueHudMessage(Iap2Csm.encode(frame.messageId, frame.body), frame.messageId,
-                        it.canStart, it.commitStart)) {
+                        it.canStart, it.commitStart, it.onDiscarded)) {
                     ensureCurrentLink()
                     throw IOException("iAP2 链路在排队 0x${frame.messageId.toString(16)} 时关闭")
                 }
             }
-            channel.flushHudMessages()
+            channel.flushHudMessages(allowHudStart, discardUnstartedHud = stopIdentified && fragmentExpired)
         }
         for (index in 0 until 64) {
             val bytes = channel.recvFileTransfer() ?: break

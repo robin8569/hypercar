@@ -321,13 +321,24 @@ jobs:
           # 注意：本块内不要出现 Actions 的表达式插值（双花括号），否则会先被
           # 替换成提交内容——多行内容会把这里撑成可执行的 shell 代码。
           SUBJECT=$(git log -1 --format=%s)
+          # 「更新说明」默认采用**上游**的说明文字，不写本地同步措辞：
+          # 先取上游同版本 Release 的更新说明段；上游还没发该版本时，
+          # 回落到本次合并带入的上游提交标题（HEAD^2 即被合入的上游提交）。
+          NOTES_UPD=$( { gh api "repos/fw867/hypercar/releases/tags/v${VERSION}" --jq '.body' 2>/dev/null \
+            | grep -m1 '更新说明' \
+            | sed -E 's/^.*\*\*更新说明\*\*[：:][[:space:]]*//'; } || true )
+          if [ -z "${NOTES_UPD}" ]; then
+            NOTES_UPD=$(git log -1 --format=%s HEAD^2 2>/dev/null || true)
+          fi
+          [ -n "${NOTES_UPD}" ] || NOTES_UPD="${SUBJECT}"
+          NOTES_UPD=$(printf '%s' "${NOTES_UPD}" | sed -E 's/[[:space:]]*\[(release|publish)\][[:space:]]*$//')
           # 注意：这里是**未加引号**的 heredoc，会展开 $VAR；正文里不要出现反引号
           # （未引号 heredoc 里反引号是命令替换，会执行 adb 并把错误写进 notes）。
           # SUBJECT 里的反引号无此问题：变量展开的结果不会被再次求值。
           cat > notes.md <<EOF
           HyperCar ${VERSION}（正式签名）
 
-          **更新说明**：${SUBJECT}
+          **更新说明**：${NOTES_UPD}
 
           Android 自绘车机 UI，通过无线 CarPlay / AirPlay 投送高德／百度地图与音乐卡片。Kotlin / Compose 绘制界面并使用 MediaCodec 编码，Rust 负责协议协商和 H.264 / PCM 推流；无需 CarLife、CarWith 或 PC hub，不需要 root。
 

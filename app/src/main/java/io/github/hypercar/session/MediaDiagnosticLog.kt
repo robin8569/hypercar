@@ -8,6 +8,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Serial, bounded handoff from native callbacks to the existing log writer. */
 internal class MediaDiagnosticLog(
     capacity: Int = 128,
+    private val overflowLabel: String = "VIDEO-LOG",
     private val write: suspend (String) -> Unit,
 ) {
     private sealed interface Entry {
@@ -19,13 +20,19 @@ internal class MediaDiagnosticLog(
     private val dropped = AtomicInteger()
 
     fun offer(line: String) {
-        if (entries.trySend(Entry.Line(line)).isFailure) dropped.incrementAndGet()
+        tryOffer(line)
+    }
+
+    fun tryOffer(line: String): Boolean {
+        if (entries.trySend(Entry.Line(line)).isSuccess) return true
+        dropped.incrementAndGet()
+        return false
     }
 
     suspend fun run() {
         for (entry in entries) {
             val overflow = dropped.getAndSet(0)
-            if (overflow > 0) write("VIDEO-LOG: 队列已满，丢弃 $overflow 条诊断")
+            if (overflow > 0) write("$overflowLabel: 队列已满，丢弃 $overflow 条诊断")
             when (entry) {
                 is Entry.Line -> write(entry.text)
                 is Entry.Barrier -> entry.done.complete(Unit)
@@ -52,8 +59,10 @@ internal class MediaDiagnosticLog(
                 line.startsWith("EVENT: 车机命令 type=requestSiri（") ||
                 line.startsWith("MEDIA-KEY: ") || line.startsWith("MEDIA-KEY-GATE: ") ||
                 line.startsWith("CARUI: console input ") ||
+                line.startsWith("CLUSTER: command=") ||
                 line.startsWith("IAP2-MEDIA: ") || line.startsWith("iap2 rx=0x6800 non-media/undeclared HID ") ||
-                isScopedHidLine(line)
+                isScopedHidLine(line) ||
+                line.startsWith("WIFI-IAP#") && " IAP2-LIBRARY: " in line
 
         private val iap2HidFrame = Regex("""\b(?:RX|ACK-only) .*\bid=0x680[0-3](?: |$)""")
 
@@ -63,8 +72,15 @@ internal class MediaDiagnosticLog(
                     " iap2 rx=0x6800 non-media/undeclared HID " in line || iap2HidFrame.containsMatchIn(line))
 
         fun queuesNativeLine(line: String): Boolean = queuesInputLine(line) ||
+            line.startsWith("BMW-AUDIO-ROUTE: ") ||
+            line.startsWith("M2PRO: ") ||
             line.startsWith("VIDEO-FEEDBACK: ") || line.startsWith("VIDEO-QUEUE: ") ||
             line.startsWith("VIDEO-QOS: ") || line.startsWith("VIDEO: reset source ") ||
             line.startsWith("VIDEO: keepAlive written ") || line.startsWith("CLUSTER: keepAlive written ")
+
+        fun queuesM2ProSessionLine(line: String): Boolean =
+            line.startsWith("MODES: ") || line.startsWith("SCREEN-LIFECYCLE: ") ||
+                (line.startsWith("RTSP#") && ("对端 EOF" in line || "读取失败" in line ||
+                    "type=changeModes" in line || "type=requestUI" in line))
     }
 }

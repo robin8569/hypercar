@@ -72,6 +72,13 @@ object RustCoreBridge {
         }
         fun onIap2Ingress(id: Long, ticket: Long, bytes: ByteArray, writtenSynAck: Long = 0): Boolean =
             io.github.hypercar.iap2.WifiIap2Bridge.receive(id, ticket, bytes, writtenSynAck)
+        fun acquireHudIap2Write(id: Long, generation: Long, ticket: Long): Long =
+            io.github.hypercar.navigation.HudSourceWrites.acquireIfCurrent {
+                io.github.hypercar.iap2.WifiIap2Bridge.canStartHudWrite(id, generation, ticket)
+            }
+        fun releaseHudIap2Write(stamp: Long) = io.github.hypercar.navigation.HudSourceWrites.release(stamp)
+        fun canStartIap2Write(id: Long, generation: Long, ticket: Long): Boolean =
+            io.github.hypercar.iap2.WifiIap2Bridge.canStartLiveWrite(id, generation, ticket)
         fun onIap2ScreenSetupAccepted(id: Long) { io.github.hypercar.iap2.WifiIap2Bridge.screenSetupAccepted(id) }
         fun onIap2Stop(id: Long) { io.github.hypercar.iap2.WifiIap2Bridge.stop(id) }
     }
@@ -97,12 +104,24 @@ object RustCoreBridge {
 
     fun clusterMapAvailable(w: Int, h: Int) = ClusterMapEncoder.available(w, h)
     fun clusterMapCapable() = ClusterMapEncoder.capable()
-    fun openClusterMap(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int): ClusterMapEncoder? =
-        ClusterMapEncoder.open(w, h, x, y, sw, sh, fps)
+    fun clusterMapObservation() = ClusterMapEncoder.mapObservation()
+    fun acquireClusterMapWrite(round: Long, requireReady: Boolean, guidance: Long): Long =
+        io.github.hypercar.navigation.HudSourceWrites.tryAcquireIfCurrent {
+            ClusterMapEncoder.permitFrame(round, requireReady, guidance)
+        }
+    /** Current route generation, or zero when navigation no longer owns a route. */
+    fun projectedNavigationRouteGeneration(): Long = io.github.hypercar.navigation.NavigationSources.ownedRouteGeneration() ?: 0L
+    fun projectedNavigationCapturePath(): Int = io.github.hypercar.carui.CarAudioCapture.navigationCapturePath()
+    fun acquireProjectedNavigationRouteWrite(generation: Long): Long = io.github.hypercar.navigation.HudSourceWrites.tryAcquireIfCurrent {
+        projectedNavigationRouteGeneration() == generation
+    }
+    fun releaseProjectedNavigationRouteWrite(stamp: Long) = io.github.hypercar.navigation.HudSourceWrites.release(stamp)
+    fun openClusterMap(w: Int, h: Int, x: Int, y: Int, sw: Int, sh: Int, fps: Int, round: Long, cardGeneration: Long): ClusterMapEncoder? =
+        ClusterMapEncoder.open(w, h, x, y, sw, sh, fps, round, cardGeneration)
 
     /** JNI factory belongs to the stable bridge, independent of delegated session listeners. */
-    fun createCarWithTranscoder(inputHevc: Boolean, outputHevc: Boolean, width: Int, height: Int, targetWidth: Int, targetHeight: Int, fps: Int, csd: ByteArray): CarWithHevcTranscoder =
-        CarWithHevcTranscoder.open(inputHevc, outputHevc, width, height, targetWidth, targetHeight, fps, csd)
+    fun createCarWithTranscoder(inputHevc: Boolean, outputHevc: Boolean, width: Int, height: Int, targetWidth: Int, targetHeight: Int, fps: Int, csd: ByteArray, content: IntArray): CarWithHevcTranscoder =
+        CarWithHevcTranscoder.open(inputHevc, outputHevc, width, height, targetWidth, targetHeight, fps, csd, content)
 
     external fun nativeSetListener(listener: EventListener?)
 
@@ -127,11 +146,28 @@ object RustCoreBridge {
                                       validator: CarWithCanvasValidator?): Boolean
     external fun nativeStopCarWith(owner: Long)
 
+    interface YadeaSourceListener {
+        fun onVideo(data: ByteArray, ptsUs: Long, codec: Int)
+        fun onSourceSize(width: Int, height: Int)
+        fun onSourceReset()
+        fun onVideoDisconnected()
+        fun onAudioFormat(tts: Boolean, rate: Int, channels: Int)
+        fun onAudioStop(tts: Boolean)
+        fun onAudio(tts: Boolean, rate: Int, channels: Int, pcm: ByteArray)
+        fun onReopen(startup: Boolean)
+        fun onSourceClosed()
+    }
+
+    external fun nativeStartYadeaSource(configJson: String, owner: Long, width: Int, height: Int, fps: Int,
+                                        confirmed: Boolean, listener: YadeaSourceListener): Boolean
+    external fun nativeYadeaTouch(owner: Long, action: Int, x: Int, y: Int): Boolean
+    external fun nativeYadeaRequestKeyFrame(owner: Long)
+
     /** Capture the native engine generation; zero means no input receiver. */
     external fun nativeVoiceKeyToken(): Long
     external fun nativeCancelMicrophone(token: Long): Boolean
     /** iAP2 voice edges share the AirPlay requestSiri/HID state machine. */
-    external fun nativeSendVoiceKey(token: Long, action: Int): Boolean
+    external fun nativeSendVoiceKey(token: Long, action: Int, wifiIap2: Boolean): Boolean
 
     external fun nativeStop()
     /** 主动退出：有界等待 TEARDOWN 和旧引擎资源释放，不用于网络丢失或蓝牙交接。 */
@@ -139,13 +175,19 @@ object RustCoreBridge {
     external fun nativeMarkWifiIap2Ready(id: Long, generation: Long, ready: Boolean): Boolean
     external fun nativeSetWifiIap2Phase(id: Long, phase: String)
     external fun nativeCanKeepWifiSession(): Boolean
-    external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int, hudSerial: Long, writeTicket: Long): Boolean
+    external fun nativeSendIap2(id: Long, generation: Long, bytes: ByteArray, hudMessageId: Int,
+        hudSerial: Long, writeTicket: Long, hudFirst: Boolean, firstWriteDeadline: Long, liveFirst: Boolean,
+        hudReplayRoute: Long, hudReplayComponent: Int, hudLaneRoute: Long, hudLaneGrant: Long): Boolean
     external fun nativeWifiIap2SendCapacity(id: Long, generation: Long): Int
     external fun nativeCancelWifiIap2Write(id: Long, generation: Long, ticket: Long)
     external fun nativeTakeWifiIap2Writes(id: Long, generation: Long): LongArray?
     external fun nativeFinishWifiIap2Ingress(id: Long, ticket: Long)
     external fun nativeWifiIap2IngressFence(id: Long, through: Long): Long
     external fun nativeWifiIap2DestinationCurrent(id: Long, generation: Long): Boolean
+    external fun nativeWifiIap2NavigationConfirmed(id: Long, generation: Long, route: Long): Boolean
+    external fun nativeWifiIap2NavigationGrant(id: Long, generation: Long, route: Long): Long
+    external fun nativeWifiIap2HudReplayWritten(id: Long, route: Long, component: Int, messageId: Int): Boolean
+    external fun nativeWifiIap2HudWriteStarted(id: Long, generation: Long, ticket: Long): Boolean
     external fun nativePublishCarWithGps(id: Long, fields: LongArray?)
     external fun nativeWifiIap2PeerSyn(id: Long)
     external fun nativeSendWifiIap2Detect(id: Long, generation: Long): Boolean

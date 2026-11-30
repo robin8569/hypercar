@@ -9,6 +9,46 @@ const MAX_GOP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GOP_FRAMES: usize = 180;
 const MAX_GOP_AGE: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Default)]
+struct NavigationCache {
+    revision: u64,
+    cue: Option<(crate::carlife::navigation::NavigationUpdate, u64)>,
+}
+
+impl NavigationCache {
+    fn replace(&mut self, cue: Option<(crate::carlife::navigation::NavigationUpdate, u64)>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.cue = cue;
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NavigationReplay {
+    cache: Arc<Mutex<NavigationCache>>,
+    revision: u64,
+}
+
+impl NavigationReplay {
+    pub(crate) fn with_current<T>(&self,
+        consume: impl FnOnce(&crate::carlife::navigation::NavigationUpdate, u64) -> T) -> Option<T> {
+        let cache = self.cache.lock();
+        if cache.revision != self.revision { return None; }
+        cache.cue.as_ref().map(|(cue, sampled_at)| consume(cue, *sampled_at))
+    }
+}
+
+fn elapsed_realtime_millis() -> u64 {
+    #[cfg(target_os = "android")]
+    {
+        // Same clock as Android SystemClock.elapsedRealtime(), including suspend.
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) } == 0 {
+            return (t.tv_sec as u64) * 1000 + (t.tv_nsec as u64) / 1_000_000;
+        }
+    }
+    crate::timing::monotonic_nanos() / 1_000_000
+}
+
 #[derive(Default)]
 struct Feed {
     target: Option<mpsc::UnboundedSender<(CarLifeEvent, FrameOrigin)>>,
@@ -16,6 +56,7 @@ struct Feed {
     gop: VecDeque<CarLifeEvent>, bytes: usize, since: Option<Instant>,
     codec: Option<VideoCodec>, size: Option<(u32,u32)>, source_fps: Option<u32>,
     formats: [Option<CarLifeEvent>;3], handshake: bool,
+    navigation: Arc<Mutex<NavigationCache>>,
     media_rate: tokio::sync::watch::Sender<Option<u32>>,
     #[cfg(test)]
     frames: u64,
@@ -27,10 +68,15 @@ impl Feed {
             CarLifeEvent::SourceReset { cache_cleared } => {
                 self.clear_video(); self.parameters.clear(); self.codec=None;
                 self.size=None; self.source_fps=None; self.formats=[None,None,None]; self.handshake=false;
+                self.navigation.lock().replace(None);
                 self.media_rate.send_replace(None);
                 if let Some(cleared) = cache_cleared { cleared.notify_one(); }
             }
             CarLifeEvent::Handshake => self.handshake=true,
+            CarLifeEvent::Navigation(Some(update)) if matches!(update.action, 1 | 2) =>
+                self.navigation.lock().replace(Some((update.clone(), elapsed_realtime_millis()))),
+            CarLifeEvent::Navigation(Some(update)) if update.action == 3 => self.navigation.lock().replace(None),
+            CarLifeEvent::NavigationReset => self.navigation.lock().replace(None),
             CarLifeEvent::EncoderFrameRate(rate) => self.source_fps = Some(*rate),
             CarLifeEvent::EncoderResolution{width,height} => {
                 if self.size.is_some_and(|old|old!=(*width,*height)) {
@@ -87,6 +133,14 @@ impl Feed {
         let (tx,rx)=mpsc::unbounded_channel();
         let _=tx.send((CarLifeEvent::SourceReset { cache_cleared: None }, FrameOrigin::Live));
         if self.handshake {let _=tx.send((CarLifeEvent::Handshake, FrameOrigin::Live));}
+        {
+            let mut cache = self.navigation.lock();
+            cache.revision = cache.revision.wrapping_add(1);
+            if cache.cue.is_some() {
+                let replay = NavigationReplay { cache: self.navigation.clone(), revision: cache.revision };
+                let _ = tx.send((CarLifeEvent::NavigationReplay(replay), FrameOrigin::Cached));
+            }
+        }
         for format in self.formats.iter().flatten() {let _=tx.send((format.clone(), FrameOrigin::Cached));}
         self.target=Some(tx); self.replay(); rx
     }
@@ -108,13 +162,28 @@ struct Prepared {
     stop: Arc<DialStop>, task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Prepared {
-    fn drop(&mut self) {self.stop.cancel(); self.task.abort(); if let Some(mic)=&self.microphone {mic.request(false);}}
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.task.abort();
+        self.feed.lock().navigation.lock().replace(None);
+        if let Some(mic)=&self.microphone {mic.request(false);}
+    }
 }
 #[derive(Default)]
 struct Slot {newest:u64, current:Option<Prepared>}
 static SOURCE: Lazy<Mutex<Slot>>=Lazy::new(||Mutex::new(Slot::default()));
 
 pub(crate) fn prepare(owner:u64,cfg:&EngineConfig, system_canvas:Option<crate::carlife::SystemCanvasHint>)->Result<(),String> {
+    prepare_for(owner, cfg, system_canvas, None, move |startup| crate::reopen_carwith_entry(owner, startup))
+}
+
+pub(crate) fn prepare_for(
+    owner: u64,
+    cfg: &EngineConfig,
+    system_canvas: Option<crate::carlife::SystemCanvasHint>,
+    receiver: Option<crate::carlife::ReceiverDisplay>,
+    reopen: impl Fn(bool) + Send + Sync + 'static,
+) -> Result<(), String> {
     let mut slot=SOURCE.lock();
     if slot.current.as_ref().is_some_and(|s|s.owner==owner) {return Ok(());}
     if owner==0 || owner<=slot.newest {return Err("stale CarWith source owner".into());}
@@ -127,11 +196,12 @@ pub(crate) fn prepare(owner:u64,cfg:&EngineConfig, system_canvas:Option<crate::c
             size: (cfg.width, cfg.height),
             max_fps: cfg.carwith_cached_max_fps.filter(|rate| *rate > 0),
             confirmed: false,
+            preserve_source_canvas: false,
         }
     } else {
         crate::carlife::ReceiverDisplay::default()
     };
-    let display = crate::carlife::DisplayRequest::new(cached);
+    let display = crate::carlife::DisplayRequest::new(receiver.unwrap_or(cached));
     let microphone=cfg.carwith_microphone.then(||Arc::new(crate::mic_probe::ProbeControl::for_carwith()));
     let vehicle_gps = Arc::new(crate::carlife::vehicle_gps::PendingLocation::default());
     let config=CarLifeConfig{
@@ -139,12 +209,12 @@ pub(crate) fn prepare(owner:u64,cfg:&EngineConfig, system_canvas:Option<crate::c
         manufacturer:if system {cfg.hu_manufacturer.clone()} else {String::new()},
         model:if system {cfg.hu_model.clone()} else {String::new()},
         width:cfg.width,height:cfg.height,fps:cfg.carwith_fps(),
-        cached_system_canvas:system_canvas.filter(|_|system),
+        cached_system_canvas:system_canvas.filter(|_|system || cfg.denso_outback_hint),
         bt_address:if system && !cfg.hu_bt_address.is_empty() {cfg.hu_bt_address.clone()} else {cfg.device_id.clone()},
         bt_name:if system && !cfg.hu_bt_name.is_empty() {cfg.hu_bt_name.clone()} else {"HyperCar".into()},
         navigation_updates:cfg.carwith_navigation_enabled,microphone:microphone.clone(),vehicle_gps:Some(vehicle_gps.clone())};
     let (hub,mut events)=CarLifeHub::connect(config,"127.0.0.1".into(),stop.clone(),Some(display.clone()),
-        move |startup| crate::reopen_carwith_entry(owner, startup))?;
+        reopen)?;
     let feed=Arc::new(Mutex::new(Feed::default()));let sink=feed.clone();
     let task=tokio::spawn(async move {while let Some(event)=events.recv().await {sink.lock().receive(event);}});
     slot.current=Some(Prepared{owner,hub:Arc::new(hub),feed,display,microphone,vehicle_gps,stop,task});
@@ -171,6 +241,15 @@ pub(crate) fn stop(owner:u64) {
     // A tap may retire this attempt before its off-thread prepare reaches Rust.
     slot.newest = slot.newest.max(owner);
     if slot.current.as_ref().is_some_and(|s|s.owner==owner) {slot.current=None;}
+}
+
+pub(crate) fn with_hub(owner: u64, action: impl FnOnce(&CarLifeHub)) -> bool {
+    let slot = SOURCE.lock();
+    let Some(source) = slot.current.as_ref().filter(|source| source.owner == owner) else {
+        return false;
+    };
+    action(&source.hub);
+    true
 }
 pub(crate) fn diagnostic_phase(owner: u64) -> Option<Arc<crate::carlife::DiagnosticPhase>> {
     SOURCE.lock().current.as_ref().filter(|source| source.owner == owner)
@@ -369,9 +448,61 @@ mod tests {
         assert_eq!(kinds,vec![0x67,0x68,0x65,0x41]);
     }
 
+    #[test]
+    fn reattaching_replays_guidance_only_until_cancel_or_source_reset() {
+        use crate::carlife::navigation::NavigationUpdate;
+        let mut feed = Feed::default();
+        let update = NavigationUpdate { action: 2, turn: Some(7), distance: Some(35), road: String::new() };
+        let restored = |feed: &mut Feed| {
+            let mut rx = feed.attach();
+            assert!(matches!(rx.try_recv(), Ok((CarLifeEvent::SourceReset { .. }, FrameOrigin::Live))));
+            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|(event, origin)| match (event, origin) {
+                (CarLifeEvent::NavigationReplay(replay), FrameOrigin::Cached) => replay.with_current(|cue, _| cue.clone()),
+                _ => None,
+            })
+        };
+        feed.receive(CarLifeEvent::Navigation(Some(update.clone())));
+        assert_eq!(restored(&mut feed), Some(update.clone()));
+        feed.receive(CarLifeEvent::Navigation(None));
+        assert_eq!(restored(&mut feed), Some(update.clone()));
+        feed.receive(CarLifeEvent::Navigation(Some(NavigationUpdate { action: 3, ..update.clone() })));
+        assert_eq!(restored(&mut feed), None);
+        feed.receive(CarLifeEvent::Navigation(Some(update.clone())));
+        feed.receive(CarLifeEvent::NavigationReset);
+        assert_eq!(restored(&mut feed), None);
+        feed.receive(CarLifeEvent::Navigation(Some(update)));
+        feed.receive(CarLifeEvent::SourceReset { cache_cleared: None });
+        assert_eq!(restored(&mut feed), None);
+    }
+
     #[tokio::test]
     async fn screen_replay_writes_cached_avc_idr_without_a_new_source_frame() {
         verify_first_idr(FrameOrigin::Cached).await;
+    }
+
+    #[test]
+    fn queued_navigation_replay_cannot_outlive_its_attach_cancel_or_reset() {
+        use crate::carlife::navigation::NavigationUpdate;
+        let mut feed = Feed::default();
+        let update = NavigationUpdate { action: 2, turn: Some(7), distance: Some(35), road: String::new() };
+        let capture = |feed: &mut Feed| {
+            let mut rx = feed.attach();
+            std::iter::from_fn(|| rx.try_recv().ok()).find_map(|(event, _)| match event {
+                CarLifeEvent::NavigationReplay(replay) => Some(replay),
+                _ => None,
+            }).unwrap()
+        };
+        feed.receive(CarLifeEvent::Navigation(Some(update.clone())));
+        let old_attach = capture(&mut feed);
+        let current = capture(&mut feed);
+        assert_eq!(old_attach.with_current(|cue, _| cue.clone()), None);
+        assert_eq!(current.with_current(|cue, _| cue.clone()), Some(update.clone()));
+        feed.receive(CarLifeEvent::Navigation(Some(NavigationUpdate { action: 3, ..update.clone() })));
+        assert_eq!(current.with_current(|cue, _| cue.clone()), None);
+        feed.receive(CarLifeEvent::Navigation(Some(update)));
+        let before_reset = capture(&mut feed);
+        feed.receive(CarLifeEvent::SourceReset { cache_cleared: None });
+        assert_eq!(before_reset.with_current(|cue, _| cue.clone()), None);
     }
 
     #[tokio::test]

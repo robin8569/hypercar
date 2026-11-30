@@ -6,6 +6,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HeadUnitPickerTest {
+    @Test fun toyotaIsImmediatelyAboveMotorcycleAndUsesGenericConnectionPolicy() {
+        val profiles = HeadUnitProfiles.builtin
+        val groups = HeadUnitPicker.groups(profiles)
+        val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
+        assertEquals("brand:toyota", groups[motorcycle - 1].id)
+        val toyota = groups[motorcycle - 1].profiles.single()
+        assertEquals(listOf(toyota), HeadUnitPicker.search(profiles, "丰田 威兰达 航盛"))
+        val generic = HeadUnitProfiles.GENERIC
+        assertEquals(generic.connectionPolicy(), toyota.connectionPolicy().copy(id = generic.id, label = generic.label,
+            model = generic.model, notes = generic.notes, verified = generic.verified, listing = generic.listing))
+    }
+
+    @Test fun electricVehicleCategoryFollowsMotorcycleAndHasNoCarPlayProfiles() {
+        val groups = HeadUnitPicker.groups(HeadUnitProfiles.builtin)
+        val motorcycle = groups.indexOfFirst { it.id == HeadUnitCategory.MOTORCYCLE.key }
+        assertTrue(motorcycle >= 0)
+        val electric = groups[motorcycle + 1]
+        assertEquals(HeadUnitPicker.ELECTRIC_VEHICLE_GROUP, electric.id)
+        assertTrue(electric.profiles.isEmpty())
+        assertEquals(listOf(ElectricVehicleProfile.Yadea), electric.electricVehicles)
+    }
+
+    @Test fun searchListsYadeaSeparatelyFromCarPlayProfiles() {
+        assertEquals(listOf(ElectricVehicleProfile.Yadea), HeadUnitPicker.electricVehicles("电动车 雅迪"))
+        assertTrue(HeadUnitPicker.electricVehicles("宝马").isEmpty())
+        assertTrue(HeadUnitPicker.search(HeadUnitProfiles.builtin, "雅迪").isEmpty())
+    }
+
     @Test fun groupsByBrandAndKeepsSpecialCategoriesSeparate() {
         val groups = HeadUnitPicker.groups(HeadUnitProfiles.builtin).associateBy { it.label }
         assertEquals(setOf("bmw_id85", "bmw_id6", "bmw_id9"),

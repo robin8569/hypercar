@@ -94,7 +94,15 @@ pub struct EngineConfig {
     #[serde(default)]
     pub skip_bluetooth_handoff: bool,
     #[serde(default)]
+    pub m2pro_bluetooth_handoff: bool,
+    #[serde(default)]
+    pub m2pro_can_learn: bool,
+    #[serde(default)]
+    pub denso_outback_hint: bool,
+    #[serde(default)]
     pub head_unit_profile: String,
+    #[serde(default)]
+    pub bmw_id85_siri_prewarm: bool,
     #[serde(default)]
     pub mbux_screen_bootstrap: bool,
     #[serde(default)]
@@ -111,6 +119,8 @@ pub struct EngineConfig {
     pub system_carlife_source: bool,
     #[serde(default)]
     pub system_carlife_call_audio: bool,
+    #[serde(default)]
+    pub bmw_id85_self_call_audio: bool,
     #[serde(default)]
     pub hu_bt_address: String,
     #[serde(default)]
@@ -169,6 +179,10 @@ impl EngineConfig {
     fn carlife_call_audio_enabled(&self) -> bool {
         self.carlife_source && (!self.system_carlife_source || self.system_carlife_call_audio)
     }
+
+    fn call_audio_enabled(&self) -> bool {
+        self.carlife_call_audio_enabled() || (!self.carlife_source && self.bmw_id85_self_call_audio)
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +195,7 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     let enabled = |json: &serde_json::Value| {
         serde_json::from_value::<EngineConfig>(json.clone())
             .unwrap()
-            .carlife_call_audio_enabled()
+            .call_audio_enabled()
     };
     assert!(!enabled(&json));
     json["system_carlife_call_audio"] = true.into();
@@ -195,6 +209,12 @@ fn carlife_call_audio_is_opt_in_for_the_system_source() {
     assert!(!enabled(&json));
     json["system_carlife_call_audio"] = true.into();
     assert!(enabled(&json));
+    json["carlife_source"] = false.into();
+    json["bmw_id85_self_call_audio"] = true.into();
+    assert!(enabled(&json));
+    json["carlife_source"] = true.into();
+    json["system_carlife_call_audio"] = false.into();
+    assert!(!enabled(&json));
 }
 
 fn default_true() -> bool {
@@ -289,14 +309,18 @@ pub async fn run_engine(
                             }
                             CarLifeEvent::SourceReset { .. } => {
                                 *carwith_touch_size.lock() = (0, 0);
-                                crate::emit_carwith_navigation(navigation_token,None);
+                                crate::emit_carwith_navigation(navigation_token, None, true, None);
                                 let _ = voice_keys.send(crate::voice_key::RESET); let _ = vtx.send(SourceEvent::ResetVideoSource);
                                 let _=atx.send(SourceEvent::AudioStop{tts:false});
                                 let _=atx.send(SourceEvent::AudioStop{tts:true});
                                 let _=atx.send(SourceEvent::VoiceAudioStop);
                             }
                             CarLifeEvent::VideoReplay => {let _=vtx.send(SourceEvent::ReplayVideoSource);}
-                            CarLifeEvent::Navigation(update) => crate::emit_carwith_navigation(navigation_token,update.as_ref()),
+                            CarLifeEvent::NavigationReset => crate::emit_carwith_navigation(navigation_token, None, true, None),
+                            CarLifeEvent::NavigationReplay(replay) => {
+                                replay.with_current(|update, sampled_at| crate::emit_carwith_navigation(navigation_token, Some(update), false, Some(sampled_at)));
+                            }
+                            CarLifeEvent::Navigation(update) => crate::emit_carwith_navigation(navigation_token, update.as_ref(), false, None),
                             CarLifeEvent::VideoFrame { pts_us, data } => {
                                 let _ = vtx.send(SourceEvent::VideoFrameTagged { pts_us, data, codec:crate::video_format::VideoCodec::H264, origin });
                             }
@@ -338,6 +362,7 @@ pub async fn run_engine(
     let input_hub=carwith_hub.clone();
     let carwith_voice=cfg.carlife_source;
     let system_voice_enabled=cfg.carlife_source && cfg.system_carlife_source;
+    let bmw_id85_siri_prewarm = cfg.bmw_id85_siri_prewarm;
     let voice_auxiliary_input=auxiliary_input.clone();
     tasks.spawn(async move {
         let mut voice=crate::voice_key::VoiceKey::default();
@@ -362,14 +387,14 @@ pub async fn run_engine(
                 key=key_rx.recv()=>match key {
                     Some(crate::voice_key::RESET)=>{voice.reset();system_voice.reset();voice_epoch=None;},
                     Some(key)=>{
-                        if let Some(action)=crate::voice_key::action(key) {
-                            if system_voice_enabled && input_hub.as_ref().and_then(|hub|hub.system_voice_epoch()).is_some() {
+                        if let Some(event)=crate::voice_key::event(key) {
+                            if system_voice_enabled {
                                 let epoch=input_hub.as_ref().and_then(|hub|hub.system_voice_epoch());
                                 if epoch!=voice_epoch {system_voice.reset();voice_epoch=epoch;}
                                 if epoch.is_none() {continue;}
-                                let keys=system_voice.receive(action,system_clock.elapsed().as_millis() as u64);
+                                let keys=system_voice.receive(event,system_clock.elapsed().as_millis() as u64,bmw_id85_siri_prewarm);
                                 if !send_system_voice(epoch,keys) {system_voice.reset();}
-                            } else if voice.receive(action,clock.elapsed().as_millis() as u64) {
+                            } else if voice.receive(event,clock.elapsed().as_millis() as u64) {
                                 crate::emit_hid_log(&format!("VOICE-KEY: action=Start source={}",if voice_probe.is_some() {"car-microphone-probe"} else if carwith_voice {"CarWith"} else {"phone-assistant"}));
                                 if let Some(probe) = voice_probe.as_ref() {
                                     probe.toggle();
@@ -527,6 +552,9 @@ pub async fn run_engine(
         request_receiver_stats: cfg.request_receiver_stats,
         bmw_box_bootstrap: cfg.bmw_box_bootstrap,
         skip_bluetooth_handoff: cfg.skip_bluetooth_handoff,
+        m2pro_bluetooth_handoff: cfg.m2pro_bluetooth_handoff,
+        m2pro_can_learn: cfg.m2pro_can_learn,
+        denso_outback_hint: cfg.denso_outback_hint,
         head_unit_profile: cfg.head_unit_profile.clone(),
         mbux_screen_bootstrap: cfg.mbux_screen_bootstrap,
         id9_screen_bootstrap: cfg.id9_screen_bootstrap,
@@ -576,6 +604,7 @@ pub async fn run_engine(
         screen_ready_tx,
         &mut pending_cleanup,
         receiver_audio_generation.clone(),
+        auxiliary_input.clone(),
         ) => match result {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -589,7 +618,7 @@ pub async fn run_engine(
     // Requests share the encrypted control channel, with their own CSeq; feedback continues independently.
     let mut auxiliary=outcome.aux_audio.map(|session| {
         let mut controller = crate::aux_audio::Controller::spawn(session,auxiliary_input.clone(),main_audio_tx.clone(),fallback_audio_tx,shutdown.clone());
-        if cfg.carlife_call_audio_enabled() { controller.arm_calls(main_audio_tx); }
+        if cfg.call_audio_enabled() { controller.arm_calls(main_audio_tx); }
         controller
     });
     let keepalive = outcome.keepalive;
@@ -1244,6 +1273,15 @@ pub(crate) async fn video_pump(
     // 16ms tick：仅用于 keepAlive 节拍（真帧由视频泵推送）
     let mut tick = tokio::time::interval(Duration::from_millis(16));
     loop {
+        let outback_projection = video_pipeline.lock().outback_projection;
+        if converter.set_outback_projection(outback_projection) {
+            converted.clear();
+            if let Some(s) = &mut sender {
+                s.reset_source();
+                if let Some(owner) = source_owner { crate::carwith_source::request_fresh_video(owner); }
+                else { crate::emit_force_keyframe(); }
+            }
+        }
         if let Some(owner) = source_owner.filter(|_| sender.is_some()) {
             if let Some(fps) = converter.take_rate_recovery() {
                 crate::carwith_source::report_video_rate_failure(owner, fps);
@@ -1263,6 +1301,7 @@ pub(crate) async fn video_pump(
             command = screen_ready_rx.recv(), if commands_open => match command {
                 Some(crate::screen_session::ScreenCommand::Install(mut s)) => {
                     diagnostic_phase.set_streaming(false);
+                    video_pipeline.lock().outback_presented = None;
                     converter.set_target(s.receiver_size(), video_pipeline.lock().display_max_fps);
                     converted.clear();
                     if let Some((w, h)) = pending_size.take() {
@@ -1283,6 +1322,7 @@ pub(crate) async fn video_pump(
                         let state = modes.lock();
                         if state.can_restore_screen(revision) && next.session_is_live() {
                             diagnostic_phase.set_streaming(false);
+                            video_pipeline.lock().outback_presented = None;
                             converter.set_target(next.receiver_size(), video_pipeline.lock().display_max_fps);
                             converted.clear();
                             next.set_resource_grant(modes.clone(),revision);
@@ -1306,6 +1346,7 @@ pub(crate) async fn video_pump(
                 }
                 Some(crate::screen_session::ScreenCommand::Pause(reply)) => {
                     diagnostic_phase.set_streaming(false);
+                    video_pipeline.lock().outback_presented = None;
                     converter.pause(); converted.clear();
                     drop(sender.take());
                     recovering_backlog = false;
@@ -1329,6 +1370,7 @@ pub(crate) async fn video_pump(
                 }
             } => { let (processed,ev)=ev; match ev {
                 Some(SourceEvent::VideoBacklogDropped { frames, bytes, oldest_ms }) => {
+                    if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
                     converted.clear();
                     converter.discard_backlog();
                     recovering_backlog = sender.is_some();
@@ -1339,6 +1381,7 @@ pub(crate) async fn video_pump(
                     }
                 }
                 Some(event @ (SourceEvent::ResetVideoSource | SourceEvent::ReplayVideoSource)) => {
+                    if outback_projection.is_some() { video_pipeline.lock().outback_presented = None; }
                     encoder_size = None; pending_size = None;
                     let fresh_source = matches!(event, SourceEvent::ResetVideoSource);
                     if fresh_source {
@@ -1356,6 +1399,9 @@ pub(crate) async fn video_pump(
                 Some(SourceEvent::EncoderResolution { width, height }) => {
                     // 手机回报实际编码尺寸 → 同步 AirPlay 画布（VideoConfig 宽高）。
                     // 必须在首帧引出 VideoConfig 之前生效，否则车机按旧画布解码。
+                    if outback_projection.is_some() && encoder_size != Some((width, height)) {
+                        video_pipeline.lock().outback_presented = None;
+                    }
                     encoder_size = Some((width, height));
                     if let Some(s) = sender.as_mut() {
                         if converter.output_size().is_none() {
@@ -1443,6 +1489,10 @@ pub(crate) async fn video_pump(
                         }
                         let written_frames = s.frames_sent() - before_frames;
                         if written_frames > 0 {
+                            if let Some((projection, content)) = converter.outback_content() {
+                                let mut pipeline = video_pipeline.lock();
+                                if pipeline.outback_projection == Some(projection) { pipeline.outback_presented = Some(content); }
+                            }
                             diagnostic_phase.set_streaming(true);
                             if recovering_backlog {
                                 recovering_backlog = false;
@@ -1943,6 +1993,8 @@ struct AudioPumpStat {
 pub enum CarLifeEvent {
     GoToDesktop,
     Navigation(Option<crate::carlife::navigation::NavigationUpdate>),
+    NavigationReplay(crate::carwith_source::NavigationReplay),
+    NavigationReset,
     SourceReset { cache_cleared: Option<Arc<Notify>> },
     /// Replay for a new screen transport without resetting active audio/navigation.
     VideoReplay,
