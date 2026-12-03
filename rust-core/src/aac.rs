@@ -98,7 +98,15 @@ mod platform {
             }
             Ok(frames)
         }
-        fn drain(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        /// Discard PCM not yet submitted and drain pending MediaCodec output without
+    /// rebuilding the codec, so a borrow/return cycle keeps the codec and its
+    /// priming state (avoids the ~1s cold-start gap after a voice-key return).
+    pub fn flush(&mut self) {
+        self.pending.clear();
+        let _ = self.drain();
+    }
+
+    fn drain(&mut self) -> io::Result<Vec<Vec<u8>>> {
             let mut frames = Vec::new();
             for _ in 0..64 { // Bound work even if a broken vendor codec keeps reporting changes.
                 unsafe {
@@ -150,6 +158,7 @@ impl AacEncoder {
     pub fn at_rate(_: u32) -> io::Result<Self> { Err(io::Error::other("AAC encoder requires Android")) }
     pub fn sample_rate(&self) -> u32 { 48000 }
     pub fn encode(&mut self, _: &[i16]) -> io::Result<Vec<Vec<u8>>> { Err(io::Error::other("AAC encoder requires Android")) }
+    pub fn flush(&mut self) {}
 }
 
 /// Accept raw output, or a complete, single AAC-LC 44.1/48 kHz stereo ADTS frame from a vendor codec.

@@ -526,6 +526,8 @@ object HyperCarRepo {
     // 不需要用户去点「连接」。用户主动断开时置 userDisconnectRequested，不再重连。
     private var reconnectJob: Job? = null
     private var sessionUiJob: Job? = null
+    // Car+（OPPO）延后拉起：源端预热完成后先等 CONTROL_READY，再启动 Car+ App。
+    @Volatile private var carPlusPendingLaunch = 0L
     @Volatile private var sessionCarSource = "car_ui"
     @Volatile private var sessionCallAudioEnabled = false
     private var sessionBmwSelfCallAudio = false
@@ -5380,6 +5382,10 @@ object HyperCarRepo {
                     )
                     // The source service already receives and caches independently.
                     val ctx = appContext()
+                    if (ctx != null && carPlusPendingLaunch == diagnosticId && SettingsStore.carPlusMode && !sessionSystemCarLife) {
+                        carPlusPendingLaunch = 0L
+                        scope.launch { launchCarPlusAfterControlReady(ctx, diagnosticId) }
+                    }
                     if (ctx != null && carWithInstrumentMapAllowed) {
                         io.github.hypercar.core.CarWithInstrumentMap.refresh()
                     }
@@ -5430,6 +5436,8 @@ object HyperCarRepo {
 
         override fun onCarWithReopen(attempt: Long, startup: Boolean) {
             if (!CarLifeSourcePolicy.shouldReopen(sessionCarSource,startup)) return
+            // Car+ 延后：CONTROL_READY 之前不因源端拒绝而提前拉起，等 CONTROL_READY 统一拉起。
+            if (SettingsStore.carPlusMode && carPlusPendingLaunch == attempt) return
             if (!carWithEntries.claimReopen(attempt, startup)) return
             scope.launch {
                 val ctx = appContext() ?: return@launch
@@ -6846,29 +6854,36 @@ object HyperCarRepo {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!current()) return@launch
                 log("CARWITH: 车联守候与接收服务就绪；启动源端 attempt=$diagnosticId；独立保持至本轮连接结束")
-                val launchTime = System.currentTimeMillis()
-                val result = if (sessionSystemCarLife) waitForSystemCarLife(context,diagnosticId) else launchCarWith(context, diagnosticId)
-                if (!current()) return@launch
-                val version = runCatching {
-                    val pkg = when {
-                        sessionSystemCarLife -> StartupRequirements.systemCarLifePackage(context)
-                        SettingsStore.carPlusMode -> StartupRequirements.OPPO_CAR_PLUS_PACKAGE
-                        else -> StartupRequirements.CARWITH_PACKAGE
+                if (SettingsStore.carPlusMode && !sessionSystemCarLife) {
+                    // A 方案：源端预热已完成，但 Car+ App 的拉起延后到 CONTROL_READY，
+                    // 避免 CarPlay 尚未完成握手就提前拉起 Car+。
+                    carPlusPendingLaunch = diagnosticId
+                    log("CARWITH-START: car_plus 源端预热完成 attempt=$diagnosticId；等待 CONTROL_READY 再拉起")
+                } else {
+                    val launchTime = System.currentTimeMillis()
+                    val result = if (sessionSystemCarLife) waitForSystemCarLife(context,diagnosticId) else launchCarWith(context, diagnosticId)
+                    if (!current()) return@launch
+                    val version = runCatching {
+                        val pkg = when {
+                            sessionSystemCarLife -> StartupRequirements.systemCarLifePackage(context)
+                            SettingsStore.carPlusMode -> StartupRequirements.OPPO_CAR_PLUS_PACKAGE
+                            else -> StartupRequirements.CARWITH_PACKAGE
+                        }
+                        if (sessionSystemCarLife) {
+                            val installed=StartupRequirements.SYSTEM_CARLIFE_PACKAGES.mapNotNull { candidate ->
+                                runCatching { context.packageManager.getPackageInfo(candidate,0).let { info ->
+                                    "$candidate=${info.versionName}/${info.longVersionCode}"
+                                } }.getOrNull()
+                            }.joinToString(",").ifBlank { "unknown" }
+                            log("CARLIFE-ENGINES: entry_package=$pkg installed_packages=[$installed]; package version is not negotiated protocol; see CARLIFE-PROTOCOL")
+                        }
+                        pkg?.let { context.packageManager.getPackageInfo(it, 0).let { info -> "${info.versionName}/${info.longVersionCode}" } } ?: "unknown"
+                    }.getOrDefault("unknown")
+                    log("CARWITH-START: attempt=$diagnosticId version=$version $result")
+                    kotlinx.coroutines.delay(6_000)
+                    if (current()) CarWithStartupDiagnostics.collect(launchTime) { evidence ->
+                        if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
                     }
-                    if (sessionSystemCarLife) {
-                        val installed=StartupRequirements.SYSTEM_CARLIFE_PACKAGES.mapNotNull { candidate ->
-                            runCatching { context.packageManager.getPackageInfo(candidate,0).let { info ->
-                                "$candidate=${info.versionName}/${info.longVersionCode}"
-                            } }.getOrNull()
-                        }.joinToString(",").ifBlank { "unknown" }
-                        log("CARLIFE-ENGINES: entry_package=$pkg installed_packages=[$installed]; package version is not negotiated protocol; see CARLIFE-PROTOCOL")
-                    }
-                    pkg?.let { context.packageManager.getPackageInfo(it, 0).let { info -> "${info.versionName}/${info.longVersionCode}" } } ?: "unknown"
-                }.getOrDefault("unknown")
-                log("CARWITH-START: attempt=$diagnosticId version=$version $result")
-                kotlinx.coroutines.delay(6_000)
-                if (current()) CarWithStartupDiagnostics.collect(launchTime) { evidence ->
-                    if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -6902,6 +6917,29 @@ object HyperCarRepo {
         val message="请在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"
         log("SYSTEM-CARLIFE: attempt=$attempt package_detected=$detected $message")
         return message
+    }
+
+    /** Car+（OPPO）延后到 CONTROL_READY 才拉起；保留版本日志与启动诊断。 */
+    private suspend fun launchCarPlusAfterControlReady(ctx: Context, diagnosticId: Long) {
+        if (!SettingsStore.carPlusMode || sessionSystemCarLife) return
+        if (!sessionLive.get() || connectionAttemptId != diagnosticId || !carWithEntries.current(diagnosticId)) return
+        val launchTime = System.currentTimeMillis()
+        val result = launchCarWith(ctx, diagnosticId)
+        if (!sessionLive.get() || connectionAttemptId != diagnosticId || !carWithEntries.current(diagnosticId)) return
+        val version = runCatching {
+            StartupRequirements.OPPO_CAR_PLUS_PACKAGE
+                ?.let { ctx.packageManager.getPackageInfo(it, 0).let { info -> "${info.versionName}/${info.longVersionCode}" } }
+                ?: "unknown"
+        }.getOrDefault("unknown")
+        log("CARWITH-START: attempt=$diagnosticId version=$version $result")
+        kotlinx.coroutines.delay(6_000)
+        if (sessionLive.get() && connectionAttemptId == diagnosticId && carWithEntries.current(diagnosticId)) {
+            CarWithStartupDiagnostics.collect(launchTime) { evidence ->
+                if (sessionLive.get() && connectionAttemptId == diagnosticId && carWithEntries.current(diagnosticId)) {
+                    log("CARWITH-START: attempt=$diagnosticId $evidence")
+                }
+            }
+        }
     }
 
     internal suspend fun launchCarWith(ctx: Context, attempt: Long, entries: CarWithEntryGate = carWithEntries): String {

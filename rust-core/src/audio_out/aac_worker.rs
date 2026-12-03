@@ -107,9 +107,17 @@ impl AacWorker {
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
         Self::spawn_resettable(ownership, rate, move |generation, restart, pcm| {
-            if generation != previous || restart {
-                encoder.take();
+            if generation != previous {
+                // A voice-key borrow/return advances `losses` without tearing down the
+                // type-102 stream. Flush stale AU and keep the codec (and its priming
+                // state) instead of rebuilding MediaCodec, which caused a ~1s cold-start
+                // gap after every return.
+                if let Some(enc) = encoder.as_mut() { enc.flush(); }
                 previous = generation;
+            }
+            if restart {
+                // CodecRecovery still explicitly restarts a stalled codec.
+                encoder.take();
             }
             if encoder.is_none() {
                 encoder = Some(AacEncoder::at_rate(rate)?);
