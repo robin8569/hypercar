@@ -1511,6 +1511,7 @@ fun CarSourceSection(
         if (connected) return
         if (source == "car_ui" && !ShizukuTools.isReady) return
         if (source == "carwith" && !io.github.hypercar.session.StartupRequirements.carWithInstalled(ctx)) return
+        if (source == "car_plus" && !io.github.hypercar.session.StartupRequirements.oppoCarPlusInstalled(ctx)) return
         SettingsStore.carSource = source
         io.github.hypercar.settings.SettingsRevision.bump()
         HyperCarRepo.log("STARTUP: 画面来源=$source，重新检查启动条件")
@@ -1521,12 +1522,14 @@ fun CarSourceSection(
             SectionLabel(text = title)
             GlassPanel(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 AdaptiveChoiceGroup(
-                    options = listOf("car_ui" to "自绘界面", "carwith" to "CarWith", "system_carlife" to "CarLife+"),
+                    options = listOf("car_ui" to "自绘界面", "carwith" to "CarWith", "system_carlife" to "CarLife+",
+                        "car_plus" to "Car+"),
                     selected = current,
                     onSelect = ::selectSource,
                     enabled = { source -> !connected && when (source) {
                         "car_ui" -> startup.shizukuReady
                         "carwith" -> startup.carWithInstalled
+                        "car_plus" -> startup.carPlusInstalled
                         else -> true
                     } },
                     labelStyle = MaterialTheme.typography.labelMedium,
@@ -1536,6 +1539,7 @@ fun CarSourceSection(
                     connected -> "断开连接后可切换画面来源。"
                     current == "system_carlife" -> "在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"
                     current == "carwith" -> "CarWith 画面按车机屏幕自动换算并按需拉伸，源画面最高 2560×2560，无需手动设置。"
+                    current == "car_plus" -> "Car+（OPPO）按车机屏幕自动换算，源画面最高 2560×2560，无需手动设置。"
                     !startup.shizukuReady -> "自绘 UI 需先在「权限与后台」完成 Shizuku 授权。"
                     else -> "自绘 UI 使用下方显示设置。"
                 }, color = TextSecondary, style = MaterialTheme.typography.bodySmall)
@@ -1549,7 +1553,7 @@ fun CarSourceSection(
                 if (current == "car_ui" && SettingsStore.headUnitProfileId == "bmw_id85") {
                     BmwSelfCallAudioSwitch(!connected)
                 }
-                if (!startup.carWithInstalled && current != "system_carlife") {
+                if (!startup.carWithInstalled && current != "system_carlife" && current != "car_plus") {
                     Text("未安装系统 CarWith，此选项不可用。", color = AmberWarning,
                         style = MaterialTheme.typography.bodySmall)
                 }
@@ -1627,6 +1631,17 @@ fun CarSourceSection(
                 modifier = Modifier.fillMaxWidth(), filled = current == "system_carlife")
             SystemCarLifeSettingsShortcut(!connected)
             if (current == "system_carlife") SystemCarLifeCallAudioSwitch(!connected)
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = StrokeGlass.copy(alpha = 0.5f))
+            Spacer(Modifier.height(16.dp))
+            Text("OPPO Car+", color = TextPrimary, style = MaterialTheme.typography.titleSmall)
+            Text(if (startup.carPlusInstalled) "通过 OPPO Car+（com.oplus.ocar）投屏，投屏无需 Shizuku，连接后自动拉起。"
+                else "未检测到 OPPO Car+（com.oplus.ocar），当前设备无法选择此模式。",
+                color = if (startup.carPlusInstalled) TextSecondary else AmberWarning,
+                style = MaterialTheme.typography.bodySmall)
+            CapsuleButton(if (current == "car_plus") "已选择 Car+" else "选择 Car+",
+                onClick = { selectSource("car_plus") }, enabled = !connected && startup.carPlusInstalled,
+                modifier = Modifier.fillMaxWidth(), filled = current == "car_plus")
             if (!compact) {
                 Spacer(Modifier.height(8.dp))
                 Text("从安装或授权页面返回后会自动重新检查。", color = TextSecondary,

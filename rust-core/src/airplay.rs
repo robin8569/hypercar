@@ -3783,7 +3783,12 @@ pub(crate) fn supports_realtime_media_rebuild(p: &AirplayParams, info: &Value, d
         || info.get("model").and_then(Value::as_str).filter(|model| !model.is_empty())
             .or(p.receiver_model.as_deref())
             .is_some_and(|model| model.to_ascii_uppercase().starts_with("MB_"));
-    !desktop && !mercedes
+    // NBT Evo (BMW ID6) keeps the original type-102 sender on unborrow. A
+    // replacement SETUP/RECORD makes the head unit drop the CarPlay session, so
+    // the retained stream is resynchronized instead (see flush_realtime_sync).
+    let nbt_evo = p.nbt_audio_first || p.head_unit_profile == "bmw_id6"
+        || crate::nbt::matches(info);
+    !desktop && !mercedes && !nbt_evo
 }
 
 pub(crate) fn supports_rejected_aac_recovery(p: &AirplayParams, info: &Value) -> bool {
@@ -4733,6 +4738,8 @@ pub(crate) async fn negotiate_realtime_audio(
         out.scheduled_main_clock = p.head_unit_profile == "bmw_id85";
         out.realtime_flush_enabled = out.scheduled_main_clock && !p.desktop_receiver &&
             p.request_receiver_stats && codec.stream_type() == 102;
+        out.realtime_resync_on_regain = p.head_unit_profile == "bmw_id6"
+            || p.nbt_audio_first || crate::nbt::matches(info);
         if p.head_unit_profile == "bmw_id9" {
             out.observe_id9_resume(channel.audio_unborrow_generation.clone());
         }

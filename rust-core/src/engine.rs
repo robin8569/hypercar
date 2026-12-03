@@ -820,6 +820,7 @@ async fn audio_pump(
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
+    let mut last_owned = false;
     loop {
         let sender_id = out.as_ref().and_then(|a| a.pacing_id);
         let rtsp = sender_id.map(|id| id.rtsp).or_else(|| pipeline.lock().control_trace_id);
@@ -886,6 +887,7 @@ async fn audio_pump(
                     }
                     out=next; paused=false;
                     if let Some(sender) = &out { sender.set_resend_active(true); }
+                    last_owned = out.as_ref().is_some_and(AudioOut::owns_audio);
                 }
                 Some(MainCommand::RetireRejectedRealtime { target, grant, reply }) => {
                     let modes = grant.modes.lock();
@@ -956,6 +958,7 @@ async fn audio_pump(
                     if matches!(replacement, RealtimeReplacement::Retired { .. }) { pipeline.audio_ready = true; paused = false; }
                     out = Some(output);
                     if let Some(sender) = &out { sender.set_resend_active(true); }
+                    last_owned = out.as_ref().is_some_and(AudioOut::owns_audio);
                     if let Some(reply) = reply_after_install { let _ = reply.send(()); }
                 }
                 None => commands_open=false,
@@ -971,6 +974,7 @@ async fn audio_pump(
                         pipeline.lock().observe_main_sender(Some(&a));
                         out = Some(a);
                         if let Some(sender) = &out { sender.set_resend_active(true); }
+                        last_owned = out.as_ref().is_some_and(AudioOut::owns_audio);
                     }
                 }
                 ready = None;
@@ -1116,6 +1120,18 @@ async fn audio_pump(
                 let generation = ownership.map(|state| state.losses);
                 // Keep this snapshot through mixing and encoding, including any awaits.
                 let rtp_generation = ownership.filter(|state| state.owned).map(|state| state.losses);
+                // NBT Evo: on unborrow (owned false→true) resync the retained stream
+                // instead of rebuilding it, otherwise the head unit drops CarPlay.
+                let owned_now = ownership.map(|state| state.owned).unwrap_or(false);
+                if owned_now && !last_owned && out.as_ref().is_some_and(|a| a.realtime_resync_on_regain) {
+                    if let Some(a) = out.as_mut() {
+                        let started = std::time::Instant::now();
+                        let _ = a.flush_realtime_sync().await;
+                        pacing.costs.sync_us = pacing.costs.sync_us.max(started.elapsed().as_micros());
+                        emit_log("AUDIO-REBUILD: NBT unborrow resync marker+sync on retained type-102 stream");
+                    }
+                }
+                last_owned = owned_now;
                 let playback_generation = out.as_ref().filter(|audio| audio.realtime_flush_enabled)
                     .and_then(|_| auxiliary.flush_playback_generation());
                 let now=tokio::time::Instant::now();

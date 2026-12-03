@@ -9,6 +9,7 @@ data class StartupReadiness(
     val locationEnabled: Boolean = true,
     val shizukuReady: Boolean = false,
     val carWithInstalled: Boolean = false,
+    val carPlusInstalled: Boolean = false,
     val overlayAllowed: Boolean = false,
 ) {
     val manualIssues: List<String> get() = buildList {
@@ -19,6 +20,7 @@ data class StartupReadiness(
         when (source) {
             "car_ui" -> if (!shizukuReady) add("安装、启动 Shizuku 并授权 HyperCar")
             "carwith" -> if (!carWithInstalled) add("安装并启用系统 CarWith（com.miui.carlink）")
+            "car_plus" -> if (!carPlusInstalled) add("安装并启用 OPPO Car+（com.oplus.ocar）")
             // User starts the phone's own WLAN connection screen; no Xiaomi dependency.
             "system_carlife" -> Unit
             else -> add("选择车机画面来源")

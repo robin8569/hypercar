@@ -304,6 +304,7 @@ pub struct AudioOut {
     media_recovery_fade: Option<MediaRecoveryFade>,
     pub(crate) scheduled_main_clock: bool,
     pub(crate) realtime_flush_enabled: bool,
+    pub(crate) realtime_resync_on_regain: bool,
     pub(crate) main_playback_generation: Option<u64>,
     realtime_flush_cut: Option<crate::realtime_flush::Cut>,
     realtime_flush_resync: Option<crate::realtime_flush::Cut>,
@@ -379,6 +380,7 @@ impl AudioOut {
             media_recovery_fade: None,
             scheduled_main_clock: false,
             realtime_flush_enabled: false,
+            realtime_resync_on_regain: false,
             main_playback_generation: None,
             realtime_flush_cut: None,
             realtime_flush_resync: None,
@@ -862,9 +864,22 @@ impl AudioOut {
             }
             fresh = expected_generation == Some(generation);
         }
-        if !fresh || !self.owns_audio() {
+        if !fresh {
             self.blocked_samples = self.blocked_samples.saturating_add(frames.len() as u64);
             self.marker_pending = true;
+            if self.is_aac() { self.aac.take(); self.aac_needs_reset = true; }
+            if let Some(encoder)=self.opus.as_mut() { encoder.reset()?; }
+            return Ok(());
+        }
+        if !self.owns_audio() {
+            self.blocked_samples = self.blocked_samples.saturating_add(frames.len() as u64);
+            self.marker_pending = true;
+            // D2: 借走音频期间车机解码时钟仍在前进，手机侧时钟也不能冻结。
+            // 只走源时钟 aac_input_ts 与 RTP 时钟 ts、不发包，归还后时间戳
+            // 才不会滞后一个借走周期（否则车机会把滞后包当过期包丢弃 → 无声）。
+            let borrow_frames = (frames.len() / CHANNELS) as u32;
+            self.aac_input_ts = self.aac_input_ts.wrapping_add(borrow_frames);
+            self.ts = self.ts.wrapping_add(borrow_frames);
             if self.is_aac() { self.aac.take(); self.aac_needs_reset = true; }
             if let Some(encoder)=self.opus.as_mut() { encoder.reset()?; }
             return Ok(());
@@ -1255,6 +1270,14 @@ impl AudioOut {
             Some(_) => Ok(()),
             None => self.send_sync_now(now).await,
         }
+    }
+
+    /// NBT Evo 归还音频后的重同步：在保留的原 type-102 流上打一个 RTP marker
+    /// 并立即发一次 sync 包，让车机重新锚定 RTP↔NTP，而不重建 SETUP/RECORD。
+    pub(crate) async fn flush_realtime_sync(&mut self) -> std::io::Result<()> {
+        if !self.owns_audio() { return Ok(()); }
+        self.marker_pending = true;
+        self.send_sync_now(crate::timing::monotonic_nanos()).await
     }
 
     /// 已发送音频包数（对外统计）。

@@ -12,21 +12,22 @@ internal object CarLifeSourcePolicy {
         HeadUnitProfiles.BMW_ID85.id, HeadUnitProfiles.BMW_ID9.id, HeadUnitProfiles.WINPLAY.id,
     )
 
-    fun isGateway(source: String) = source == "carwith" || source == "system_carlife"
+    fun isGateway(source: String) = source == "carwith" || source == "system_carlife" || source == "car_plus"
     fun allowsLinkTrip(source: String, protocolProfileId: String) =
-        source == "carwith" || source == "system_carlife" && protocolProfileId in systemCarLifeTripProfiles
+        source == "carwith" || source == "car_plus" ||
+            source == "system_carlife" && protocolProfileId in systemCarLifeTripProfiles
     fun canPrepareBmwInbound(source: String, profile: HeadUnitProfile, peer: String?): Boolean =
         if (isGateway(source)) profile.id == HeadUnitProfiles.BMW_ID85.id && mac(peer) != null
         else profile.protocolProfileId.startsWith("bmw_")
 
     fun allowsCallAudio(source: String, systemCallAudio: Boolean) =
-        source == "carwith" || source == "system_carlife" && systemCallAudio
+        source == "carwith" || source == "car_plus" || source == "system_carlife" && systemCallAudio
 
     fun allowsBmwSelfCallAudio(source: String, profile: HeadUnitProfile, enabled: Boolean) =
         enabled && source == "car_ui" && profile.id == HeadUnitProfiles.BMW_ID85.id
 
     fun shouldReopen(source: String, startup: Boolean) =
-        source == "carwith" || source == "system_carlife" && startup
+        source == "carwith" || source == "car_plus" || source == "system_carlife" && startup
 
     fun prewarmSize(systemCarLife: Boolean, cached: CarWithDisplay?, manualSize: Pair<Int, Int>): Pair<Int, Int> =
         cached?.let { it.width to it.height } ?: if (systemCarLife) manualSize else

@@ -6850,7 +6850,11 @@ object HyperCarRepo {
                 val result = if (sessionSystemCarLife) waitForSystemCarLife(context,diagnosticId) else launchCarWith(context, diagnosticId)
                 if (!current()) return@launch
                 val version = runCatching {
-                    val pkg=if (sessionSystemCarLife) StartupRequirements.systemCarLifePackage(context) else StartupRequirements.CARWITH_PACKAGE
+                    val pkg = when {
+                        sessionSystemCarLife -> StartupRequirements.systemCarLifePackage(context)
+                        SettingsStore.carPlusMode -> StartupRequirements.OPPO_CAR_PLUS_PACKAGE
+                        else -> StartupRequirements.CARWITH_PACKAGE
+                    }
                     if (sessionSystemCarLife) {
                         val installed=StartupRequirements.SYSTEM_CARLIFE_PACKAGES.mapNotNull { candidate ->
                             runCatching { context.packageManager.getPackageInfo(candidate,0).let { info ->
@@ -6902,7 +6906,11 @@ object HyperCarRepo {
 
     internal suspend fun launchCarWith(ctx: Context, attempt: Long, entries: CarWithEntryGate = carWithEntries): String {
         // Do not probe 7240 with a disposable client: it consumes a real CarLife connection.
-        val comp = "com.miui.carlink/com.miui.carlink.castfwk.usb.CarlifeAdbActivity"
+        // Car+（OPPO）与 CarWith（小米）同为 CarLife 网关，只是入口组件不同。
+        val carPlus = SettingsStore.carPlusMode
+        val pkg = if (carPlus) StartupRequirements.OPPO_CAR_PLUS_PACKAGE else "com.miui.carlink"
+        val cls = if (carPlus) "$pkg.CarlifeActivity" else "$pkg.castfwk.usb.CarlifeAdbActivity"
+        val comp = "$pkg/$cls"
         var shellStatus = "Shizuku 未就绪"
         val launched = entries.launch(attempt, shell = {
             if (!ShizukuTools.isReady) return@launch false
@@ -6914,7 +6922,7 @@ object HyperCarRepo {
         }, fallback = {
             shellStatus += runCatching {
                 ctx.startActivity(android.content.Intent().setComponent(
-                    android.content.ComponentName("com.miui.carlink", "com.miui.carlink.castfwk.usb.CarlifeAdbActivity"))
+                    android.content.ComponentName(pkg, cls))
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 "；startActivity($comp) 已调用"
             }.getOrElse { "；startActivity($comp) 失败 ${it.javaClass.simpleName}" }

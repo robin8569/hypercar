@@ -10,6 +10,7 @@ import io.github.hypercar.shizuku.ShizukuTools
 
 object StartupRequirements {
     const val CARWITH_PACKAGE = "com.miui.carlink"
+    const val OPPO_CAR_PLUS_PACKAGE = "com.oplus.ocar"
     internal val SYSTEM_CARLIFE_PACKAGES = listOf("com.samsung.android.carlink",
         "com.samsung.android.smartcarlink", "com.baidu.carlife.samsung", "com.baidu.carlife.honor", "com.baidu.carlife")
 
@@ -39,6 +40,11 @@ object StartupRequirements {
         context.packageManager.getApplicationInfo(CARWITH_PACKAGE, 0).enabled
     }.getOrDefault(false)
 
+    @Suppress("DEPRECATION")
+    fun oppoCarPlusInstalled(context: Context): Boolean = runCatching {
+        context.packageManager.getApplicationInfo(OPPO_CAR_PLUS_PACKAGE, 0).enabled
+    }.getOrDefault(false)
+
     fun read(context: Context): StartupReadiness = StartupReadiness(
         source = SettingsStore.carSource.takeIf { SettingsStore.carSourceSelected },
         missingPermissions = AppPermissions.missingRequired(context).map {
@@ -59,6 +65,7 @@ object StartupRequirements {
         locationEnabled = AppPermissions.isLocationServiceOn(context),
         shizukuReady = ShizukuTools.isReady,
         carWithInstalled = carWithInstalled(context),
+        carPlusInstalled = oppoCarPlusInstalled(context),
         overlayAllowed = AppPermissions.hasOverlay(context),
     )
 }

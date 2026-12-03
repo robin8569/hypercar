@@ -380,6 +380,8 @@ object SettingsStore {
     /** 是否 CarWith 模式。 */
     val carWithMode: Boolean get() = carSource == "carwith"
     val systemCarLifeMode: Boolean get() = carSource == "system_carlife"
+    /** 是否 OPPO Car+ 模式（CarLife 网关，入口为 com.oplus.ocar）。 */
+    val carPlusMode: Boolean get() = carSource == "car_plus"
     val carLifeMode: Boolean get() = io.github.hypercar.session.CarLifeSourcePolicy.isGateway(carSource)
 
     var systemCarLifeCallAudio: Boolean
