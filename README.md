@@ -1,5 +1,5 @@
 # HyperCar
-原版基础上添加OPPO一加真我Car+车联感谢[fw867]([https://github.com/fw867) · 
+原版基础上添加OPPO一加真我Car+车联感谢[fw867](https://github.com/fw867)
 
 让 Android 手机连接无线 CarPlay 车机或雅迪仪表，将地图、音乐和应用画面送到车机屏幕，并转发声音与触摸操作。无线 CarPlay 支持 **自绘车机 UI**、**小米 CarWith** 和 **系统 CarLife+** 三种画面来源。雅迪仪表支持 CarWith 和 CarLife+ 导航投屏，可在手机预览上操作。
 
