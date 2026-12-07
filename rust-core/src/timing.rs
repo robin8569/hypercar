@@ -74,6 +74,23 @@ pub(crate) fn monotonic_at(at: std::time::Instant) -> u64 {
     }
 }
 
+/// 把**调用线程**提到实时音频调度档（nice 为负，越小越高）。
+///
+/// Linux 上 `setpriority(PRIO_PROCESS, 0, ...)` 的 who=0 只作用于当前线程；
+/// Android 允许应用把自己的线程压到负 nice（RLIMIT_NICE=40 → 最低 -20）。
+/// 权限不足（EPERM）时返回 false，调用方降级处理即可，不影响功能。
+pub(crate) fn raise_thread_priority(nice: i32) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) == 0 }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = nice;
+        false
+    }
+}
+
 /** timesync 请求 payload type（RTCP）。 */
 const PT_TIMESYNC_REQUEST: u8 = 0xD2;
 /** timesync 应答 payload type。 */

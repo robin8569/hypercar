@@ -4471,7 +4471,11 @@ pub(crate) fn supports_realtime_media_rebuild(p: &AirplayParams, info: &Value, d
         || info.get("model").and_then(Value::as_str).filter(|model| !model.is_empty())
             .or(p.receiver_model.as_deref())
             .is_some_and(|model| model.to_ascii_uppercase().starts_with("MB_"));
-    !desktop && !mercedes
+    // NBT Evo（BMW ID6）在归还音频后重建 SETUP/RECORD 会让车机丢掉整个 CarPlay 会话
+    // （v654 实车日志：RECORD 后 3ms EOF）。保留原 type=102 流，归还时由
+    // AudioOut::enable_nbt_media_resume 打 RTP marker + sync 重新锚定。
+    let nbt_evo = p.nbt_audio_first || p.head_unit_profile == "bmw_id6" || crate::nbt::matches(info);
+    !desktop && !mercedes && !nbt_evo
 }
 
 pub(crate) fn uses_bmw_box_aac_restart(p: &AirplayParams, desktop: bool) -> bool {

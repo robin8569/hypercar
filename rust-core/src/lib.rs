@@ -157,6 +157,10 @@ static TOKIO_RT: Lazy<Runtime> = Lazy::new(|| {
     Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("hypercar-core")
+        // 音频泵（拍点调度 + 提交 AAC）就跑在这几个 worker 上。手机高负载时
+        // 整段被系统挂起 200ms 是 ID6 后台听歌卡顿的主因，把 worker 提到实时
+        // 音频档可以缩短被抢占的窗口；无权限时静默降级。
+        .on_thread_start(|| { crate::timing::raise_thread_priority(-16); })
         .enable_all()
         .build()
         .expect("tokio runtime 创建失败")

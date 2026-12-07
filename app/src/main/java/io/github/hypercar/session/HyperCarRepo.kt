@@ -570,6 +570,8 @@ object HyperCarRepo {
     private var reconnectJob: Job? = null
     private var sessionUiJob: Job? = null
     @Volatile private var sessionCarSource = "car_ui"
+    /** Car+（OPPO）延后拉起：源端预热完成后先等 CONTROL_READY，再启动 Car+ App。 */
+    @Volatile private var carPlusPendingLaunch = 0L
     @Volatile private var sessionCallAudioEnabled = false
     private var sessionSelfCallAudio = false
     private val sessionCarLifeMode: Boolean get() = CarLifeSourcePolicy.isGateway(sessionCarSource)
@@ -3123,6 +3125,8 @@ object HyperCarRepo {
                 accepted
             }
             var invitationOnly = false
+            // bmw_id6：邀请早于 iAP2 时只等一次，避免车机始终不建蓝牙时被永久卡住。
+            var bmwInviteIap2WaitDone = false
             val citroenReconnect = CitroenPairedReconnect<Network>().takeIf {
                 p.id == HeadUnitProfiles.CITROEN.id && !sessionCarLifeMode
             }
@@ -3205,6 +3209,26 @@ object HyperCarRepo {
                 var endpoint = candidate.endpoint
                 val selectedInvite = candidate.invitation
                 val discoveryCurrent = candidate.discoveryCurrent
+                // bmw_id6：车机在蓝牙 iAP2 会话建立前发来的 Wi-Fi ctrl 邀请，会话会在 RECORD
+                // 之后被车机断掉（邀请时 bluetoothSession=false 的那几轮必掉）。这里一次性等
+                // 本轮 iAP2 完成握手，超时仍按原流程放行，只等一次。
+                if (!bmwInviteIap2WaitDone && selectedInvite != null &&
+                    p.id == HeadUnitProfiles.BMW_ID6.id && !coordinator.isSessionActive
+                ) {
+                    bmwInviteIap2WaitDone = true
+                    val waitStartedAt = SystemClock.elapsedRealtime()
+                    while (sessionLive.get() && !coordinator.isSessionActive &&
+                        SystemClock.elapsedRealtime() - waitStartedAt < BMW_INVITE_IAP2_WAIT_MS
+                    ) {
+                        delay(25)
+                    }
+                    log(
+                        "ACTIVATION: bmw_id6 邀请早于 iAP2，已等待 ${SystemClock.elapsedRealtime() - waitStartedAt}ms" +
+                            " active=${coordinator.isSessionActive}——重新取本轮端点与邀请",
+                    )
+                    if (!sessionLive.get()) return
+                    continue@activation
+                }
                 if (discoveryCurrent?.invoke() == false) continue@activation
                 if (retryTarget != null && !canRetryWifi(retryTarget)) {
                     HyperCarRepo.fail("同车 Wi-Fi 恢复已失效", diagnosticId, allowReconnect = false, endOldRfcomm = null)
@@ -5625,6 +5649,11 @@ object HyperCarRepo {
                     sessionIdentity?.let { ensurePairingIdentity(it) }
                     val diagnosticId = connectionAttemptId
                     connectionDiagnostics.mark(diagnosticId, ConnectionDiagnostics.Stage.CONTROL_READY)
+                    // Car+ 延后拉起：CarPlay 控制通道就绪后再唤醒 Car+ App，避免过早邀请导致断链。
+                    if (carPlusPendingLaunch == diagnosticId) {
+                        carPlusPendingLaunch = 0L
+                        appContext()?.let { ctx -> scope.launch { launchCarPlusAfterControlReady(ctx, diagnosticId) } }
+                    }
                     connectionDiagnostics.report().lastOrNull()?.let { log(it) }
                     MusicBridge.onCarConnected(callbackOwner)
                     streaming = true
@@ -5762,6 +5791,8 @@ object HyperCarRepo {
 
         override fun onCarWithReopen(attempt: Long, startup: Boolean) {
             if (!CarLifeSourcePolicy.shouldReopen(sessionCarSource,startup)) return
+            // Car+ 延后：CONTROL_READY 之前不因源端重开请求而提前拉起，统一等 CONTROL_READY。
+            if (carPlusPendingLaunch == attempt) return
             if (!carWithEntries.claimReopen(attempt, startup)) return
             scope.launch {
                 val ctx = appContext() ?: return@launch
@@ -7048,6 +7079,8 @@ object HyperCarRepo {
      * 永远等不到（拆链还会把车机侧的等待计时反复清零）。窗口内链路保持、每 15s 报进度。
      */
     private const val ENDPOINT_TIMEOUT_MILLIS = 300_000L
+    /** bmw_id6 等待“邀请前先到”的蓝牙 iAP2 会话的上限；超时按原流程继续，只等一次。 */
+    private const val BMW_INVITE_IAP2_WAIT_MS = 6_000L
     private const val WIFI_RETRY_INVITATION_MS = 60_000L
     private const val WIFI_LOSS_CREDENTIAL_WAIT_MILLIS = 12_000L
 
@@ -7242,6 +7275,13 @@ object HyperCarRepo {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (!current()) return@launch
                 log("CARWITH: 车联守候与接收服务就绪；启动源端 attempt=$diagnosticId；独立保持至本轮连接结束")
+                if (!systemCarLife && provider == CarWithSourceProvider.Oppo) {
+                    // Car+（OPPO）在 CarPlay 尚未 CONTROL_READY 时拉起会换来一次过早邀请，
+                    // 车机随后断链。源端预热完成后先记账，等 CONTROL_READY 再拉起 App。
+                    carPlusPendingLaunch = diagnosticId
+                    log("CARWITH-START: car_plus 源端预热完成 attempt=$diagnosticId；等待 CONTROL_READY 再拉起")
+                    return@launch
+                }
                 val launchTime = System.currentTimeMillis()
                 val result = if (systemCarLife) waitForSystemCarLife(context, diagnosticId)
                     else launchCarWith(context, diagnosticId)
@@ -7294,6 +7334,26 @@ object HyperCarRepo {
         val message="请在手机车联中打开 CarLife+ 的无线连接并开始连接，保持页面等待，HyperCar 会自动接入。"
         log("SYSTEM-CARLIFE: attempt=$attempt package_detected=$detected $message")
         return message
+    }
+
+    /** Car+（OPPO）延后到 CONTROL_READY 才拉起；保留版本日志与启动诊断。 */
+    private suspend fun launchCarPlusAfterControlReady(ctx: Context, diagnosticId: Long) {
+        fun current() = sessionLive.get() && connectionAttemptId == diagnosticId &&
+            carWithEntries.current(diagnosticId) &&
+            carWithEntries.provider(diagnosticId) == CarWithSourceProvider.Oppo
+        if (!current()) return
+        val launchTime = System.currentTimeMillis()
+        val result = launchCarWith(ctx, diagnosticId)
+        if (!current()) return
+        val version = runCatching {
+            ctx.packageManager.getPackageInfo(CarWithSourceProvider.Oppo.packageName, 0)
+                .let { info -> "${info.versionName}/${info.longVersionCode}" }
+        }.getOrDefault("unknown")
+        log("CARWITH-START: attempt=$diagnosticId version=$version $result")
+        kotlinx.coroutines.delay(6_000)
+        if (current()) CarWithStartupDiagnostics.collect(launchTime, CarWithSourceProvider.Oppo) { evidence ->
+            if (current()) log("CARWITH-START: attempt=$diagnosticId $evidence")
+        }
     }
 
     internal suspend fun launchCarWith(

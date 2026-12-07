@@ -98,6 +98,13 @@ mod platform {
             }
             Ok(frames)
         }
+        /// 丢弃尚未提交的 PCM 并抽干 MediaCodec 的待输出，但不重建编码器：
+        /// 语音键借还循环里保留 codec 与其 priming 状态，避免归还后约 1s 的冷启动空档。
+        pub fn flush(&mut self) {
+            self.pending.clear();
+            let _ = self.drain();
+        }
+
         fn drain(&mut self) -> io::Result<Vec<Vec<u8>>> {
             let mut frames = Vec::new();
             for _ in 0..64 { // Bound work even if a broken vendor codec keeps reporting changes.
@@ -150,6 +157,7 @@ impl AacEncoder {
     pub fn at_rate(_: u32) -> io::Result<Self> { Err(io::Error::other("AAC encoder requires Android")) }
     pub fn sample_rate(&self) -> u32 { 48000 }
     pub fn encode(&mut self, _: &[i16]) -> io::Result<Vec<Vec<u8>>> { Err(io::Error::other("AAC encoder requires Android")) }
+    pub fn flush(&mut self) {}
 }
 
 /// Accept raw output, or a complete, single AAC-LC 44.1/48 kHz stereo ADTS frame from a vendor codec.

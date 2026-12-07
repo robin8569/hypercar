@@ -267,9 +267,15 @@ impl AacWorker {
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
         Self::spawn_resettable(ownership, rate, move |generation, restart, pcm| {
-            if generation != previous || restart {
-                encoder.take();
+            if generation != previous {
+                // 语音键借还只推进 `losses`，不会拆掉 type=102 流。这里丢掉过期 AU、
+                // 保留 codec 与 priming 状态，避免每次归还都重建 MediaCodec 造成约 1s 卡顿。
+                if let Some(enc) = encoder.as_mut() { enc.flush(); }
                 previous = generation;
+            }
+            if restart {
+                // CodecRecovery 显式判定编码器卡死时仍然重建。
+                encoder.take();
             }
             if encoder.is_none() {
                 encoder = Some(AacEncoder::at_rate(rate)?);
