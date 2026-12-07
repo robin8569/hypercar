@@ -38,7 +38,9 @@ sealed interface UpdateUiState {
 
 object UpdateCenter {
 
-    private const val API = "https://api.github.com/repos/fw867/hypercar/releases/latest"
+    // 更新检查指向本 fork：上游 fw867 的官方包不含本地 ID6 适配与旋钮/音频改动，
+    // 一旦上游版本号越过本地版本，直接下载会覆盖定制版。
+    private const val API = "https://api.github.com/repos/robin8569/hypercar/releases/latest"
     private const val PREFS = "hypercar_update"
     private const val KEY_LAST_CHECK = "last_check_at"
     private const val KEY_DISMISSED = "dismissed_tag"
