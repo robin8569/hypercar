@@ -3178,8 +3178,6 @@ object HyperCarRepo {
                 accepted
             }
             var invitationOnly = false
-            // bmw_id6：邀请早于 iAP2 时只等一次，避免车机始终不建蓝牙时被永久卡住。
-            var bmwInviteIap2WaitDone = false
             val citroenReconnect = CitroenPairedReconnect<Network>().takeIf {
                 p.id == HeadUnitProfiles.CITROEN.id && !sessionCarLifeMode
             }
@@ -3262,26 +3260,6 @@ object HyperCarRepo {
                 var endpoint = candidate.endpoint
                 val selectedInvite = candidate.invitation
                 val discoveryCurrent = candidate.discoveryCurrent
-                // bmw_id6：车机在蓝牙 iAP2 会话建立前发来的 Wi-Fi ctrl 邀请，会话会在 RECORD
-                // 之后被车机断掉（邀请时 bluetoothSession=false 的那几轮必掉）。这里一次性等
-                // 本轮 iAP2 完成握手，超时仍按原流程放行，只等一次。
-                if (!bmwInviteIap2WaitDone && selectedInvite != null &&
-                    p.id == HeadUnitProfiles.BMW_ID6.id && !coordinator.isSessionActive
-                ) {
-                    bmwInviteIap2WaitDone = true
-                    val waitStartedAt = SystemClock.elapsedRealtime()
-                    while (sessionLive.get() && !coordinator.isSessionActive &&
-                        SystemClock.elapsedRealtime() - waitStartedAt < BMW_INVITE_IAP2_WAIT_MS
-                    ) {
-                        delay(25)
-                    }
-                    log(
-                        "ACTIVATION: bmw_id6 邀请早于 iAP2，已等待 ${SystemClock.elapsedRealtime() - waitStartedAt}ms" +
-                            " active=${coordinator.isSessionActive}——重新取本轮端点与邀请",
-                    )
-                    if (!sessionLive.get()) return
-                    continue@activation
-                }
                 if (discoveryCurrent?.invoke() == false) continue@activation
                 if (retryTarget != null && !canRetryWifi(retryTarget)) {
                     HyperCarRepo.fail("同车 Wi-Fi 恢复已失效", diagnosticId, allowReconnect = false, endOldRfcomm = null)
@@ -7132,8 +7110,6 @@ object HyperCarRepo {
      * 永远等不到（拆链还会把车机侧的等待计时反复清零）。窗口内链路保持、每 15s 报进度。
      */
     private const val ENDPOINT_TIMEOUT_MILLIS = 300_000L
-    /** bmw_id6 等待“邀请前先到”的蓝牙 iAP2 会话的上限；超时按原流程继续，只等一次。 */
-    private const val BMW_INVITE_IAP2_WAIT_MS = 6_000L
     private const val WIFI_RETRY_INVITATION_MS = 60_000L
     private const val WIFI_LOSS_CREDENTIAL_WAIT_MILLIS = 12_000L
 
