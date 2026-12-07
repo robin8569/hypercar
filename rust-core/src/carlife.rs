@@ -132,12 +132,12 @@ const TTS_DATA: u32 = 0x0004_0003;
 const CTRL_CAR_HARD_KEY_CODE: u32 = 0x68008;
 const SELECTOR_NEXT: u64 = 6;
 const SELECTOR_PREVIOUS: u64 = 7;
-// Car+ repaints once per wheel step. Handing it a burst makes the UI stall and then
-// replay the backlog, so steps are paced and the pending tail is capped.
-const ROTARY_SLOW: Duration = Duration::from_millis(55);
-const ROTARY_BURST: Duration = Duration::from_millis(90);
-const ROTARY_BURST_WINDOW: Duration = Duration::from_millis(120);
-const ROTARY_MAX_PENDING: usize = 6;
+// Native CarPlay wheel input is a signed relative delta: one report may carry up to 16 detents
+// and the source applies them in the same frame. Car+ only accepts discrete steps, so a step
+// must leave as soon as it arrives; the queue is capped at that native report limit instead of
+// being smoothed, and only steps that outlive `ROTARY_EXPIRE` are dropped.
+const ROTARY_MAX_PENDING: usize = 16;
+const ROTARY_EXPIRE: Duration = Duration::from_secs(1);
 
 /// 触摸动作（CarLife 语义：0=DOWN / 1=UP / 2=MOVE，**不是** Android 的 1/2/3）。
 pub const TOUCH_DOWN: u32 = 0;
@@ -281,11 +281,11 @@ struct QueuedControl {
     rotary: Option<Rotary>,
 }
 
-/// One iDrive wheel step awaiting its slot on the single CTRL writer.
+/// One iDrive wheel step waiting its turn on the single CTRL writer. No pacing: the writer
+/// forwards it as soon as it reaches the head, and `queued_at` only feeds expiry and lag logs.
 #[derive(Clone, Copy)]
 struct Rotary {
     dir: u8,
-    interval: Duration,
     queued_at: std::time::Instant,
 }
 
@@ -652,9 +652,9 @@ impl CarLifeHub {
         })
     }
 
-    /// Wheel steps keep their own paced tail: they never expand into a burst, they are
-    /// capped at `ROTARY_MAX_PENDING`, and a reversal drops the old direction instead of
-    /// sending it first. Queue position is the only state, so the writer stays single.
+    /// Wheel steps are forwarded immediately, in arrival order. A reversal drops the pending
+    /// steps of the old direction, and the pending tail is capped at the native CarPlay report
+    /// limit (`MAX_ROTATION_STEPS`), so a normal spin never loses a detent.
     fn enqueue_rotary(&self, code: u64) -> bool {
         let now = std::time::Instant::now();
         let dir = code as u8;
@@ -667,14 +667,6 @@ impl CarLifeHub {
             crate::emit_hid_log(&format!(
                 "CARWITH-KNOB: reverse {}->{} cleared={cleared}", last.dir, dir));
         }
-        let recent = queue.iter().rev()
-            .filter(|entry| entry.rotary.is_some_and(|r| now.duration_since(r.queued_at) < ROTARY_BURST_WINDOW))
-            .take(2).count();
-        let interval = if recent >= 2 { ROTARY_BURST } else { ROTARY_SLOW };
-        if last.is_some_and(|last| last.interval != interval) {
-            crate::emit_hid_log(&format!(
-                "CARWITH-KNOB: interval={}ms dir={dir}", interval.as_millis()));
-        }
         let mut dropped = 0;
         while queue.iter().filter(|entry| entry.rotary.is_some()).count() >= ROTARY_MAX_PENDING {
             let Some(index) = queue.iter().position(|entry| entry.rotary.is_some()) else { break; };
@@ -683,15 +675,15 @@ impl CarLifeHub {
         }
         if dropped != 0 {
             crate::emit_hid_log(&format!(
-                "CARWITH-KNOB: drop oldest={dropped} cap={ROTARY_MAX_PENDING} interval={}ms", interval.as_millis()));
+                "CARWITH-KNOB: drop oldest={dropped} cap={ROTARY_MAX_PENDING}"));
         }
         let mut body = Vec::new();
         proto::varint(&mut body, 1, code);
         queue.push(QueuedControl {
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &body),
-            expires: Some(now + Duration::from_secs(1)),
+            expires: Some(now + ROTARY_EXPIRE),
             touch: None,
-            rotary: Some(Rotary { dir, interval, queued_at: now }),
+            rotary: Some(Rotary { dir, queued_at: now }),
         });
         true
     }

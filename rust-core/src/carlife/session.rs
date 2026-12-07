@@ -1091,7 +1091,9 @@ async fn write_touch_frames(
 
 pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedControl>>>, state: Shared, stop: Arc<Notify>) {
     let mut sent=0u64;
-    let mut last_rotary: Option<std::time::Instant> = None;
+    let mut rotary_detents=0u32;
+    let mut rotary_max_depth=0usize;
+    let mut rotary_max_lag=0u128;
     let mut gesture = TouchGesture::default();
     let mut gesture_grant: Option<crate::airplay::TouchGrant> = None;
     let mut encoder_epoch=state.lock().encoder_epoch;
@@ -1109,37 +1111,19 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
             if write_touch_frames(&mut stream, &state, gesture.release(), None).await.is_err() { return; }
             gesture_grant = None;
         }
-        // A wheel step waits for its own slot. Touch and every other key must not queue
-        // behind it, so when the head is not due yet the next non-wheel entry goes first.
-        enum Pull { Item(QueuedControl), Wait(std::time::Instant), Idle }
-        let pull={
+        // A wheel step leaves as soon as it reaches the head: native CarPlay applies a whole
+        // signed delta in one frame, and any per-step delay here reads as a knob that lags
+        // behind the hand. The queue stays FIFO so a touch behind a burst is not reordered.
+        let (packet, rotary_depth)={
             let mut q=queue.lock();
-            if q.is_empty(){Pull::Idle}
+            if q.is_empty(){(None,0)}
             else {
-                let due=q[0].rotary.and_then(|rotary| last_rotary.map(|last| last + rotary.interval));
-                match due {
-                    Some(due) if std::time::Instant::now() < due => {
-                        match q.iter().position(|entry| entry.rotary.is_none()) {
-                            Some(index) => Pull::Item(q.remove(index)),
-                            None => Pull::Wait(due),
-                        }
-                    }
-                    _ => Pull::Item(q.remove(0)),
-                }
+                let packet=q.remove(0);
+                let depth=q.iter().filter(|entry| entry.rotary.is_some()).count();
+                (Some(packet),depth)
             }
         };
-        let frame = match pull {
-            Pull::Item(packet) => Some(packet),
-            Pull::Wait(due) => {
-                tokio::select! {
-                    _ = stop.notified() => return,
-                    _ = tokio::time::sleep_until(due.into()) => {}
-                }
-                continue;
-            }
-            Pull::Idle => None,
-        };
-        if let Some(packet)=frame {
+        if let Some(packet)=packet {
             if let Some(input) = packet.touch {
                 if packet.expires.is_some_and(|at| std::time::Instant::now() >= at) { continue; }
                 match input {
@@ -1191,6 +1175,7 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
             let hard_key = if kind == CTRL_CAR_HARD_KEY_CODE { first_int(&body, 1) } else { None };
             let phone_key = hard_key.filter(|code| matches!(code, 2 | 3));
             if packet.expires.is_some_and(|at|std::time::Instant::now()>=at) {
+                if packet.rotary.is_some() { crate::emit_hid_log("CARWITH-KNOB: step expired before write"); }
                 if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: key={code} dropped expired")); }
                 continue;
             }
@@ -1210,8 +1195,20 @@ pub(super) async fn control(mut stream: TcpStream, queue: Arc<Mutex<Vec<QueuedCo
             }
             sent+=1;
             if let Some(code) = phone_key { crate::emit_hid_log(&format!("PHONE-KEY: encrypted CTRL written key={code} (execution unconfirmed)")); }
-            if packet.rotary.is_some() {
-                last_rotary = Some(std::time::Instant::now());
+            if let Some(rotary) = packet.rotary {
+                let lag=std::time::Instant::now().duration_since(rotary.queued_at).as_millis();
+                rotary_detents+=1;
+                rotary_max_depth=rotary_max_depth.max(rotary_depth);
+                rotary_max_lag=rotary_max_lag.max(lag);
+                crate::emit_hid_log(&format!(
+                    "CARWITH-KNOB: sent lag={lag}ms depth={rotary_depth} dir={}",rotary.dir));
+                if rotary_depth==0 {
+                    if rotary_detents>1 {
+                        crate::emit_hid_log(&format!(
+                            "CARWITH-KNOB: burst detents={rotary_detents} max_depth={rotary_max_depth} max_lag={rotary_max_lag}ms"));
+                    }
+                    rotary_detents=0;rotary_max_depth=0;rotary_max_lag=0;
+                }
             }
             if let Some(code) = hard_key {
                 if sent <= 8 || sent % 60 == 0 {
@@ -1275,54 +1272,51 @@ pub(super) async fn data(mut stream:TcpStream,state:Shared,events:mpsc::Unbounde
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn rotary_steps_are_paced_instead_of_reaching_the_source_as_a_burst() {
+    async fn wheel_steps_reach_the_source_without_pacing() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
         let state = microphone_test_session();
         let queue = Arc::new(Mutex::new(vec![]));
         let queued_at = std::time::Instant::now();
-        for code in [6u8, 6, 7] {
+        for code in [6u8, 6, 6, 6, 6, 6, 6, 6] {
             queue.lock().push(QueuedControl {
                 bytes: build_cmd_frame(0x68008, &[8, code]),
                 expires: None,
                 touch: None,
-                rotary: Some(crate::carlife::Rotary {
-                    dir: code, interval: Duration::from_millis(55), queued_at,
-                }),
+                rotary: Some(crate::carlife::Rotary { dir: code, queued_at }),
             });
         }
         let started = tokio::time::Instant::now();
         let writer = tokio::spawn(control(client, queue, state.clone(), Arc::new(Notify::new())));
-        for expected in [6, 6, 7] {
+        for _ in 0..8 {
             let mut frame = [0; 24];
             tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut frame))
                 .await.unwrap().unwrap();
             let (kind, body, _) = read_cmd_frame(&frame).unwrap();
             assert_eq!(kind, 0x68008);
-            assert_eq!(state.lock().decrypt(&body).unwrap(), [8, expected]);
+            assert_eq!(state.lock().decrypt(&body).unwrap(), [8, 6]);
         }
-        // Two paced gaps: the burst that made Car+ stall is gone.
-        assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
+        // Eight detents leave back to back: the per-step 55ms delay is gone, so this must
+        // finish well under the 385ms the paced writer needed.
+        assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
         writer.abort();
     }
 
     #[tokio::test]
-    async fn a_waiting_rotary_step_never_holds_back_touch_input() {
+    async fn a_wheel_burst_never_holds_back_touch_input() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
         let state = microphone_test_session();
         let queue = Arc::new(Mutex::new(vec![]));
         let queued_at = std::time::Instant::now();
-        for _ in 0..2 {
+        for _ in 0..16 {
             queue.lock().push(QueuedControl {
                 bytes: build_cmd_frame(0x68008, &[8, 6]),
                 expires: None,
                 touch: None,
-                rotary: Some(crate::carlife::Rotary {
-                    dir: 6, interval: Duration::from_millis(300), queued_at,
-                }),
+                rotary: Some(crate::carlife::Rotary { dir: 6, queued_at }),
             });
         }
         queue.lock().push(QueuedControl {
@@ -1333,11 +1327,15 @@ mod tests {
         });
         let writer = tokio::spawn(control(client, queue, state.clone(), Arc::new(Notify::new())));
         let mut frame = [0; 24];
-        // The first wheel step is immediate; the second one is not due for 300ms.
+        // Every wheel step is immediate, and the plain key behind them follows at once.
+        for _ in 0..16 {
+            tokio::time::timeout(Duration::from_millis(150), peer.read_exact(&mut frame))
+                .await.expect("wheel burst waited").unwrap();
+            let (_, body, _) = read_cmd_frame(&frame).unwrap();
+            assert_eq!(state.lock().decrypt(&body).unwrap(), [8, 6]);
+        }
         tokio::time::timeout(Duration::from_millis(150), peer.read_exact(&mut frame))
-            .await.expect("first wheel step waited").unwrap();
-        tokio::time::timeout(Duration::from_millis(150), peer.read_exact(&mut frame))
-            .await.expect("plain key waited behind the paced wheel step").unwrap();
+            .await.expect("plain key waited behind the wheel burst").unwrap();
         let (kind, body, _) = read_cmd_frame(&frame).unwrap();
         assert_eq!(kind, 0x68008);
         assert_eq!(state.lock().decrypt(&body).unwrap(), [8, 20]);
