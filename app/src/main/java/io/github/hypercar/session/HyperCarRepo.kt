@@ -104,6 +104,8 @@ import io.github.hypercar.iap2.BmwCaffProbe
  *    → 本机自绘界面自采自编，经 nativePushVideoFrame / nativePushAudioPcm 投喂 Rust
  */
 object HyperCarRepo {
+    /// bmw_id6 等待"邀请前先到"的蓝牙 iAP2 会话的上限；超时按原流程继续，只等一次。
+    private const val BMW_INVITE_IAP2_WAIT_MS = 6_000L
     private val proactiveActivation = AtomicReference<ProactiveActivation?>(null)
     private val connectionDiagnostics = ConnectionDiagnostics(SystemClock::elapsedRealtime)
     @Volatile private var wifiLosses = WifiLossSnapshots<Network>(0L)
@@ -3011,6 +3013,8 @@ object HyperCarRepo {
                 accepted
             }
             var invitationOnly = false
+            // bmw_id6：邀请早于 iAP2 时只等一次，避免车机始终不建蓝牙时被永久卡住。
+            var bmwInviteIap2WaitDone = false
             val citroenReconnect = CitroenPairedReconnect<Network>().takeIf {
                 p.id == HeadUnitProfiles.CITROEN.id && !sessionCarLifeMode
             }
@@ -3093,6 +3097,27 @@ object HyperCarRepo {
                 var endpoint = candidate.endpoint
                 val selectedInvite = candidate.invitation
                 val discoveryCurrent = candidate.discoveryCurrent
+                // 车机在蓝牙 iAP2 会话建立前发来的 Wi-Fi ctrl 邀请，会话会在 RECORD 之后被车机
+                // 断掉：v654 真车日志 attempt#3（07:54:13 RECORD 后 3ms EOF）与 attempt#5
+                // （07:55:50 CSeq=9 后 1ms 关闭）都是 bluetoothSession=false；两轮成功会话则都是
+                // 先完成 iAP2 握手、车机重新邀请。这里一次性等本轮 iAP2，超时仍按原流程放行。
+                if (!bmwInviteIap2WaitDone && selectedInvite != null &&
+                    headUnitProfile.id == HeadUnitProfiles.BMW_ID6.id && !coordinator.isSessionActive
+                ) {
+                    bmwInviteIap2WaitDone = true
+                    val waitStartedAt = SystemClock.elapsedRealtime()
+                    while (sessionLive.get() && !coordinator.isSessionActive &&
+                        SystemClock.elapsedRealtime() - waitStartedAt < BMW_INVITE_IAP2_WAIT_MS
+                    ) {
+                        delay(25)
+                    }
+                    log(
+                        "ACTIVATION: bmw_id6 邀请早于 iAP2，已等待 ${SystemClock.elapsedRealtime() - waitStartedAt}ms" +
+                            " active=${coordinator.isSessionActive}——重新取本轮端点与邀请",
+                    )
+                    if (!sessionLive.get()) return
+                    continue@activation
+                }
                 if (discoveryCurrent?.invoke() == false) continue@activation
                 if (retryTarget != null && !canRetryWifi(retryTarget)) {
                     HyperCarRepo.fail("同车 Wi-Fi 恢复已失效", diagnosticId, allowReconnect = false, endOldRfcomm = null)

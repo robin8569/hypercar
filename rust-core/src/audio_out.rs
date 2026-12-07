@@ -46,6 +46,16 @@ const RTP_HEADER_LEN: usize = 12;
 const NONCE_TAIL_LEN: usize = 8;
 /** 同步包定长（8B 头 + 8B NTP + 4B 下一包时间戳）。 */
 const SYNC_PACKET_LEN: usize = 20;
+/**
+ * type 102 音频块的队列年龄上限（块从该拍到期起算，超过即判死丢弃）。
+ *
+ * 车机在 SETUP 阶段宣告 latencyMs=300（它自己的音频缓冲）。原来我们只给自己 100 ms：
+ * 2026-12-05 实车日志里进程被系统周期性冻结 60~113 ms（max_late_us=113264），每次冻结
+ * 都把队列里超过 100 ms 的块判死，2.5 分钟丢约 2.8 秒音频。
+ * 提到 240 ms（= 300 预留 60 ms 给发送抖动）后，这个量级的冻结可以完整吃下。
+ * 代价：卡顿时音频最多晚约 140 ms；Car+ 视频唇音只在卡顿瞬间偏移，恢复后自动追平。
+ */
+const AAC_LIVE_WINDOW: Duration = Duration::from_millis(240);
 
 enum AudioTransport {
     Realtime(UdpSocket),
@@ -1032,7 +1042,7 @@ impl AudioOut {
             ts: self.aac_input_ts,
             recover_until: if self.pt == 102 { recover_until } else { None },
             // Queue age is separate from the existing catch-up block deadline.
-            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + Duration::from_millis(100)),
+            live_until: (self.pt == 102).then(|| current_due.unwrap_or_else(Instant::now) + AAC_LIVE_WINDOW),
             schedule: current_due.filter(|_| self.pt == 102 && self.scheduled_main_clock).map(|due| {
                 let first = if recover_until.is_some() { due - crate::audio_pacing::period(self.sample_rate) } else { due };
                 SampleSchedule::new(first, self.sample_rate, self.main_pcm_capture_nanos)
@@ -1631,7 +1641,7 @@ mod ownership_tests {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
     #[tokio::test]
-    async fn buffered_aac_queue_full_preserves_pending_packet_timestamps() {
+    async fn buffered_aac_queue_eviction_keeps_the_newest_audio_and_skips_its_time() {
         use std::{sync::mpsc, time::Duration};
         use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
 
@@ -1675,7 +1685,9 @@ mod ownership_tests {
                 sender.send_pcm(&[]).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            for index in (0..queued).chain(std::iter::once(queued + 1)) {
+            // 队列满时丢队首：被丢掉的是第 1 块（ts=1024），所以时间轴是
+            // 0 → 2048 … 25600 → 26624，中间那段源时间被跳过而不是被压缩。
+            for index in std::iter::once(0).chain(2..=queued).chain(std::iter::once(queued + 1)) {
                 let len = receiver.read_u16().await.unwrap();
                 let mut record = vec![0; usize::from(len) - 2];
                 receiver.read_exact(&mut record).await.unwrap();

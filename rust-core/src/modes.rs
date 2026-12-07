@@ -147,11 +147,12 @@ pub(crate) struct AuxTransition { base:(u64,u64,u64), next:Modes, speech:bool }
 impl AuxTransition {
     pub fn declaration(&self)->Vec<u8> { self.next.declaration() }
 
-    pub(crate) fn navigation_declaration(&self) -> Vec<u8> {
-        let app = Value::dict(vec![("appStateID", Value::int(3)), ("entity", Value::int(self.next.apps[2]))]);
-        bplist::encode(&Value::dict(vec![("type", Value::str("modesChanged")),
-            ("params", Value::dict(vec![("appStates", Value::array(vec![app]))]))]))
-    }
+    /// 导航起止的 `modesChanged` 必须带完整快照。
+    ///
+    /// 之前只发 `appStates`，车机把缺失的 `resources` 当成"手机不再持有主屏"：
+    /// 导航开始/结束各一次，都会把画面收回车机主页，随后再用 `requestUI` 要回来
+    /// （v654 真车日志 CSeq=74/148 之后 3s 出现 requestUI）。与其它声明一样走全量。
+    pub(crate) fn navigation_declaration(&self) -> Vec<u8> { self.next.declaration() }
 }
 
 pub(crate) struct CallAudioLease { phone: u64, audio: u64 }

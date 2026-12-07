@@ -1,15 +1,32 @@
 //! MediaCodec runs independently of the real-time audio pump.
 use crate::{aac::AacEncoder, audio_pacing::StageSpan, buffered_ownership::Ownership};
-use std::{collections::VecDeque, io, sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError}}, time::{Duration, Instant}};
+use std::{collections::VecDeque, io, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc::{self, Receiver, TryRecvError}}, time::{Duration, Instant}};
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
 // A 352-frame mixer block represents about 7–8 ms at the supported rates.
-pub(super) const QUEUED_BLOCKS: usize = 8;
+//
+// 24 块 ≈ 190 ms：原先 8 块（≈64 ms）在手机被系统冻结 100~190 ms 时来不及缓冲。
+// 2026-12-05 实车日志里一次 200 ms 冻结之后 AAC 段成批过期（expired_aac_frames
+// 一路涨到 142336），就是这 64 ms 先被填满、之后的块全被拒造成的。
+pub(super) const QUEUED_BLOCKS: usize = 24;
+// 编码段单次耗时超过 20 ms 打一行诊断；超过 100 ms 的必须打（否则会被节流吃掉）。
+// 用来区分「编码器重建」「Binder 卡住」和「整个进程被冻结」，三者处理方式不同。
+const SLOW_ENCODE_LOG_NS: u64 = 20_000_000;
+const SEVERE_ENCODE_NS: u64 = 100_000_000;
+const SLOW_ENCODE_LOG_INTERVAL: Duration = Duration::from_secs(1);
+// Android THREAD_PRIORITY_AUDIO 对应 nice = -16。
+const AUDIO_THREAD_NICE: i32 = -16;
 const CHANNELS: usize = crate::audio_out::CHANNELS;
 const AU_SAMPLES: usize = crate::aac::FRAMES * CHANNELS;
 const RECOVERY_GOOD_UNITS: u8 = 3;
 const RECOVERY_EXPIRED_UNITS: u8 = 3;
 const RECOVERY_RESTART_INTERVAL: Duration = Duration::from_secs(1);
+// 重建退避：同一段卡顿里 flush 之后仍持续过期，才逐级放行重建。
+const REBUILD_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+const REBUILD_MAX_BACKOFF: Duration = Duration::from_secs(30);
+// 距上次 reset 超过这个间隔，视为新的一段卡顿，退避归零。
+const REBUILD_EPISODE_GAP: Duration = Duration::from_secs(5);
 const NO_INPUT_DROP: u64 = u64::MAX;
 
 struct CodecRecovery {
@@ -22,6 +39,56 @@ struct Input {
     generation: u64,
     pcm: Box<[i16]>,
     timing: AacTiming,
+}
+
+/// 输入队列：满时丢**队首**（最旧的一块），而不是拒绝刚提交的这块。
+///
+/// 原来用 `sync_channel` + `try_send`，满了就丢最新的一块。手机被冻结 200 ms 后，
+/// 队列里留下的是冻结刚开始的旧音频（到 worker 手里已经过期），真正新鲜的音频
+/// 反而被扔掉，AAC 段于是成批过期、码率掉档。改成队首出队后，队列里始终是最新的
+/// 一窗音频，编码器醒来直接接上当前时刻。
+struct InputQueue {
+    slots: Mutex<VecDeque<Input>>,
+    ready: Condvar,
+    closed: AtomicBool,
+}
+
+impl InputQueue {
+    fn new() -> Self {
+        Self { slots: Mutex::new(VecDeque::with_capacity(QUEUED_BLOCKS)),
+            ready: Condvar::new(), closed: AtomicBool::new(false) }
+    }
+
+    /// 返回 `Some(false)` 表示为了接纳这一块丢掉了队首；`None` 表示 worker 已停。
+    /// 调用方把 false 当作「发生了一次断点」处理，以便起恢复淡入。
+    fn push(&self, input: Input) -> Option<bool> {
+        if self.closed.load(Ordering::Acquire) { return None; }
+        let mut evicted = false;
+        {
+            let mut slots = self.slots.lock();
+            if slots.len() >= QUEUED_BLOCKS { evicted = slots.pop_front().is_some(); }
+            slots.push_back(input);
+        }
+        // 锁外通知：唤醒 worker 时不让它和提交方抢同一把锁。
+        self.ready.notify_one();
+        Some(!evicted)
+    }
+
+    fn pop(&self) -> Option<Input> {
+        let mut slots = self.slots.lock();
+        loop {
+            if let Some(input) = slots.pop_front() { return Some(input); }
+            if self.closed.load(Ordering::Acquire) { return None; }
+            self.ready.wait(&mut slots);
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.notify_all();
+    }
+
+    fn len(&self) -> usize { self.slots.lock().len() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,10 +162,18 @@ pub(super) struct Output {
 }
 
 pub(super) struct AacWorker {
-    input: SyncSender<Input>,
+    input: Arc<InputQueue>,
     output: Receiver<Output>,
     ownership: watch::Receiver<Ownership>,
     input_drop_generation: Arc<AtomicU64>,
+}
+
+impl Drop for AacWorker {
+    fn drop(&mut self) {
+        // 关掉队列，让 worker 线程阻塞中的 `pop` 立刻返回；否则线程要等到下一次
+        // 提交才可能退出，重连时旧编码器会拖住新会话。
+        self.input.close();
+    }
 }
 
 impl AacWorker {
@@ -106,7 +181,17 @@ impl AacWorker {
         let rate = encoder.sample_rate();
         let mut encoder = Some(encoder);
         let mut previous = ownership.borrow().losses;
-        Self::spawn_resettable(ownership, rate, move |generation, restart, pcm| {
+        // 2026-12-05 实车日志（10:25~10:28）：输出过期只说明"积压"（手机被系统冻结、
+        // 编码器落后），不等于 MediaCodec 坏了。原来一过期就 take() 重建，而系统忙时
+        // 重建一次要 51~659 ms；这段静音又制造新的过期，16 秒内重建 4 次、丢掉 2.8 秒
+        // 音频，听感就是连续卡顿。现在改成"先 flush、后重建"：
+        //   flush() 只清掉积压的 PCM 并捞走已编码帧（毫秒级，不碰 MediaCodec）；
+        //   同一段卡顿里 flush 之后仍然持续过期，才按 2s→4s→…→30s 退避重建。
+        let mut flushed_in_episode = false;
+        let mut last_reset: Option<Instant> = None;
+        let mut next_rebuild = Instant::now();
+        let mut rebuild_backoff = REBUILD_INITIAL_BACKOFF;
+        Self::spawn_resettable(ownership, rate, move |generation, reset, pcm| {
             if generation != previous {
                 // A voice-key borrow/return advances `losses` without tearing down the
                 // type-102 stream. Flush stale AU and keep the codec (and its priming
@@ -115,12 +200,40 @@ impl AacWorker {
                 if let Some(enc) = encoder.as_mut() { enc.flush(); }
                 previous = generation;
             }
-            if restart {
-                // CodecRecovery still explicitly restarts a stalled codec.
-                encoder.take();
+            if reset {
+                let now = Instant::now();
+                // 距上次 reset 超过 GAP ⇒ 上一段卡顿已经结束：新的一段不背上一段的退避。
+                if last_reset.is_none_or(|last| now.duration_since(last) > REBUILD_EPISODE_GAP) {
+                    flushed_in_episode = false;
+                    rebuild_backoff = REBUILD_INITIAL_BACKOFF;
+                    next_rebuild = now + rebuild_backoff;
+                }
+                last_reset = Some(now);
+                if flushed_in_episode && now >= next_rebuild {
+                    crate::emit_log(&format!("AUDIO-AAC: flush 后仍过期 重建编码器 backoff_ms={}",
+                        rebuild_backoff.as_millis()));
+                    encoder.take();
+                    flushed_in_episode = false;
+                    next_rebuild = now + rebuild_backoff;
+                    rebuild_backoff = (rebuild_backoff * 2).min(REBUILD_MAX_BACKOFF);
+                } else if let Some(enc) = encoder.as_mut() {
+                    // 每次 reset 都必须 flush：上层已经把待输出的 AU 时间戳丢掉，
+                    // 编码器里残留的旧 PCM 若继续出包，就会套上新的时间戳。
+                    let started = crate::timing::monotonic_nanos();
+                    enc.flush();
+                    crate::emit_log(&format!("AUDIO-AAC: 积压过期 flush cost_us={}",
+                        crate::timing::monotonic_nanos().saturating_sub(started) / 1_000));
+                    flushed_in_episode = true;
+                }
             }
             if encoder.is_none() {
+                // 重建 MediaCodec 是这条链路上最贵的一步（冷启动可达数百毫秒）。
+                // 单独计时，日志里才能把它和「系统冻结 / Binder 卡住」区分开：
+                // 2026-12-05 实车出现过一次 685.8 ms 的 encode，当时没有证据说明是哪一种。
+                let started = crate::timing::monotonic_nanos();
                 encoder = Some(AacEncoder::at_rate(rate)?);
+                crate::emit_log(&format!("AUDIO-AAC: 编码器重建 cost_us={}",
+                    crate::timing::monotonic_nanos().saturating_sub(started) / 1_000));
             }
             let result = encoder.as_mut().unwrap().encode(pcm);
             if result.is_err() { encoder.take(); }
@@ -141,7 +254,7 @@ impl AacWorker {
         rate: u32,
         encode: impl FnMut(u64, bool, &[i16]) -> io::Result<Vec<Vec<u8>>> + Send + 'static,
     ) -> io::Result<Self> {
-        let (input, jobs) = mpsc::sync_channel::<Input>(QUEUED_BLOCKS);
+        let input = Arc::new(InputQueue::new());
         let (results, output) = mpsc::sync_channel(QUEUED_BLOCKS);
         let worker_owner = ownership.clone();
         let input_drop_generation = Arc::new(AtomicU64::new(NO_INPUT_DROP));
@@ -149,7 +262,13 @@ impl AacWorker {
         let retirement = crate::callback_context::current()
             .and_then(|context| context.audio_shutdown)
             .map(|shutdown| shutdown.track_audio_thread());
+        let queue = input.clone();
         std::thread::Builder::new().name("hypercar-aac".into()).spawn(move || {
+            // 手机高负载时这个线程会被系统整段挂起 200 ms 以上，队列再深也兜不住；
+            // 把它提到实时音频档，尽量让系统优先调度我们（失败不致命，只降级）。
+            let raised = crate::timing::raise_thread_priority(AUDIO_THREAD_NICE);
+            crate::emit_log(&format!("AUDIO-AAC: 线程优先级 nice={AUDIO_THREAD_NICE} {}",
+                if raised { "ok" } else { "failed" }));
             // Local drop order matters, including early return and panic:
             // the captured codec must finish stop/delete before acknowledging
             // engine retirement. Dropping AacWorker itself never joins here.
@@ -158,8 +277,9 @@ impl AacWorker {
             let mut generation = None;
             let mut pcm = AacInput::default();
             let mut ready = Vec::new();
+            let mut last_slow_log: Option<Instant> = None;
             let mut recovery: Option<CodecRecovery> = None;
-            while let Ok(job) = jobs.recv() {
+            while let Some(job) = queue.pop() {
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
                 let now = Instant::now();
@@ -209,6 +329,17 @@ impl AacWorker {
                     }
                 }
                 let encode_span = StageSpan::since(started);
+                // D 档诊断：编码段单次耗时异常时打点。常态（< 20 ms）不产生日志，
+                // 大事件（≥ 100 ms）不受节流限制，保证能抓到。
+                if encode_span.duration_ns() >= SLOW_ENCODE_LOG_NS
+                    && (encode_span.duration_ns() >= SEVERE_ENCODE_NS
+                        || last_slow_log.is_none_or(|last| last.elapsed() >= SLOW_ENCODE_LOG_INTERVAL)) {
+                    last_slow_log = Some(Instant::now());
+                    crate::emit_log(&format!(
+                        "AUDIO-AAC: encode_ms={} restart={} pending_au={} partial_frames={} queued_blocks={} recovery={}",
+                        encode_span.duration_ns() / 1_000_000, restart, pcm.submitted.len(),
+                        pcm.partial.len() / CHANNELS, queue.len(), recovery.is_some()));
+                }
                 let state = *worker_owner.borrow();
                 if !state.owned || state.losses != job.generation { continue; }
                 let generation = job.generation;
@@ -234,6 +365,9 @@ impl AacWorker {
                     other => if results.send(Output { generation, payload: other.map(|_| None), encode_span, timing: None }).is_err() { break; }
                 }
             }
+            // 线程退出（队列被关闭或输出端已断）后也要关队列，让后续 submit
+            // 立刻拿到 "AAC worker stopped"，而不是继续往没人消费的队列里塞。
+            queue.close();
         })?;
         Ok(Self { input, output, ownership, input_drop_generation })
     }
@@ -249,11 +383,10 @@ impl AacWorker {
     }
 
     pub fn submit(&self, generation: u64, pcm: &[i16], timing: AacTiming) -> io::Result<bool> {
-        match self.input.try_send(Input { generation, pcm: pcm.into(), timing }) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(io::Error::other("AAC worker stopped")),
-        }
+        // true = 已入队；false = 已入队但丢了队首（发生一次断点，调用方计入丢帧并起淡入）；
+        // Err = worker 已停。
+        self.input.push(Input { generation, pcm: pcm.into(), timing })
+            .ok_or_else(|| io::Error::other("AAC worker stopped"))
     }
 
     pub fn try_output(&self) -> io::Result<Option<Output>> {
@@ -719,6 +852,7 @@ mod tests {
         begun.recv_timeout(timeout).unwrap();
         assert!(worker.try_output().unwrap().is_none());
         for _ in 0..QUEUED_BLOCKS { assert!(worker.submit(0, &[2; AU_SAMPLES], timing).unwrap()); }
+        // 队列满时丢队首：这一块仍然入队，submit 用 false 报告"丢了一块旧音频"。
         assert!(!worker.submit(0, &[3; AU_SAMPLES], timing).unwrap());
         owner.publish(false);
         owner.publish(true);

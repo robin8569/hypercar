@@ -281,12 +281,33 @@ pub(crate) fn current_pcm_due(scheduled: Instant, missed_frames: u64, rate: u32)
     scheduled + Duration::from_nanos(missed_slots.saturating_mul(slot_ns))
 }
 
-pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(60);
+/// 追帧窗口：本拍迟到超过这个值就彻底放弃补发。
+///
+/// 60ms 只够覆盖混音抖动。真车日志（2026-12-05）里整段冻结是 60–131ms，且冻结过后
+/// 单次 AAC 编码本身要 103–124ms（无重建），补发块在 60ms 窗口内根本走不完编码，
+/// 于是 `recoveries` 增长但 `expired_aac_frames` 同步增长——补了又过期，等于没补。
+pub(crate) const RECOVERY_DEADLINE: Duration = Duration::from_millis(200);
 
-/// Preserve one missed block and the current block when both already exist.
+/// 单拍最多补发几个 352 帧块。8ms 拍长下 24 块≈190ms，与 [`RECOVERY_DEADLINE`] 对齐：
+/// 一次 131ms 的冻结能在单拍内被队列完整吃掉，不再走"整块丢弃 → 车机静音一次"。
+/// 代价是这一拍要多混 24 块（约 190ms 音频），编解码压力集中在同一拍内。
+pub(crate) const MAX_RECOVERY_BLOCKS: u64 = 24;
+
+/// 追帧：把因为本拍迟到而没能发出去的队首块随本拍一起发走。
+///
+/// 旧实现只允许"迟到 1~2 个拍长且队列 ≥2 块"时补 1 块；一旦混音耗时超过两个拍长
+/// （真车日志 `window_max_mix_us=16962`，拍长 7981us）就直接把 16–32ms 音频丢掉，
+/// 队列因此每秒长 16ms、每 2–3 秒硬切一次——就是"后台听歌卡"的主要来源。
 pub(crate) fn recoverable_source_frames(late: Duration, rate: u32, queued: usize) -> u64 {
-    let slot = period(rate);
-    if late >= slot && late < slot * 2 && queued >= 704 { 352 } else { 0 }
+    const BLOCK: usize = 352;
+    if late > RECOVERY_DEADLINE { return 0; }
+    let slot = period(rate).as_nanos();
+    let missed_blocks = (late.as_nanos() / slot) as u64;
+    if missed_blocks == 0 { return 0; }
+    // 本拍自己还要用一块，队列里剩下的才允许补发。
+    let spare_blocks = (queued / BLOCK) as u64;
+    let blocks = missed_blocks.min(MAX_RECOVERY_BLOCKS).min(spare_blocks.saturating_sub(1));
+    blocks * BLOCK as u64
 }
 
 pub(crate) fn interval(rate: u32) -> tokio::time::Interval {
@@ -343,12 +364,21 @@ mod tests {
     }
 
     #[test]
-    fn short_recovery_requires_one_missed_slot_and_two_ready_blocks() {
+    fn recovery_catches_up_blocks_within_the_deadline() {
         let rate = 48_000;
         let slot = period(rate);
         assert_eq!(recoverable_source_frames(slot, rate, 704), 352);
         assert_eq!(recoverable_source_frames(slot * 2 - Duration::from_nanos(1), rate, 704), 352);
-        for (late, queued) in [(slot - Duration::from_nanos(1), 704), (slot, 703), (slot * 2, 704), (slot * 5, 4096)] {
+        // 迟到多个拍长也要追发，不再整块丢弃；队列够长时按 missed 全额追。
+        assert_eq!(recoverable_source_frames(slot * 2, rate, 704), 352);
+        assert_eq!(recoverable_source_frames(slot * 5, rate, 4096), 352 * 5);
+        // 上限：25 拍迟到（约 183ms，仍在窗口内）遇到 40 块积压 → 补满 24 块。
+        assert_eq!(recoverable_source_frames(slot * 25, rate, 352 * 40), 352 * MAX_RECOVERY_BLOCKS);
+        for (late, queued) in [
+            (slot - Duration::from_nanos(1), 704),
+            (slot, 703),
+            (RECOVERY_DEADLINE + Duration::from_nanos(1), 4096),
+        ] {
             assert_eq!(recoverable_source_frames(late, rate, queued), 0);
         }
     }

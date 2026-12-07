@@ -815,8 +815,9 @@ async fn audio_pump(
     let mut audio_errors: u64 = 0;
     let mut mixed_generation = None;
     let mut rate_mark = std::time::Instant::now();
-    let mut mixed = [0i16; SPF * 4];
-    let mut pcm_recovery_aux = [0i32; SPF * 4];
+    // 1 个当前块 + 最多 MAX_RECOVERY_BLOCKS 个追帧块（立体声交错，每帧 2 样本）。
+    let mut mixed = [0i16; SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS as usize)];
+    let mut pcm_recovery_aux = [0i32; SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS as usize)];
     let mut pacing = crate::audio_pacing::PacingTrace::new();
     let mut media_queue_trace = crate::audio_pacing::MediaQueueTrace::default();
     let mut realtime_flush_ack = auxiliary.realtime_flush_ack.subscribe();
