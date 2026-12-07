@@ -132,6 +132,12 @@ const TTS_DATA: u32 = 0x0004_0003;
 const CTRL_CAR_HARD_KEY_CODE: u32 = 0x68008;
 const SELECTOR_NEXT: u64 = 6;
 const SELECTOR_PREVIOUS: u64 = 7;
+// Car+ repaints once per wheel step. Handing it a burst makes the UI stall and then
+// replay the backlog, so steps are paced and the pending tail is capped.
+const ROTARY_SLOW: Duration = Duration::from_millis(55);
+const ROTARY_BURST: Duration = Duration::from_millis(90);
+const ROTARY_BURST_WINDOW: Duration = Duration::from_millis(120);
+const ROTARY_MAX_PENDING: usize = 6;
 
 /// 触摸动作（CarLife 语义：0=DOWN / 1=UP / 2=MOVE，**不是** Android 的 1/2/3）。
 pub const TOUCH_DOWN: u32 = 0;
@@ -271,6 +277,16 @@ struct QueuedControl {
     bytes: Vec<u8>,
     expires: Option<std::time::Instant>,
     touch: Option<QueuedTouch>,
+    /// Set for wheel (selector) steps only. Everything else must never queue behind one.
+    rotary: Option<Rotary>,
+}
+
+/// One iDrive wheel step awaiting its slot on the single CTRL writer.
+#[derive(Clone, Copy)]
+struct Rotary {
+    dir: u8,
+    interval: Duration,
+    queued_at: std::time::Instant,
 }
 
 enum QueuedTouch {
@@ -613,13 +629,16 @@ impl CarLifeHub {
         }
         let _ = self.enqueue_control(QueuedControl {
             bytes: Vec::new(), expires: None, touch: Some(QueuedTouch::Report(report.clone(), size)),
+            rotary: None,
         });
     }
 
     /// A media subscriber can disappear while a finger is down; the source survives it.
     pub fn release_touch(&self) {
         let expires = Some(std::time::Instant::now() + Duration::from_secs(1));
-        let _ = self.enqueue_control(QueuedControl { bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release) });
+        let _ = self.enqueue_control(QueuedControl {
+            bytes: Vec::new(), expires, touch: Some(QueuedTouch::Release), rotary: None,
+        });
     }
 
     fn queue_hard_key(&self, code: u64, lifetime: Duration) -> bool {
@@ -629,7 +648,52 @@ impl CarLifeHub {
             bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &body),
             expires: Some(std::time::Instant::now() + lifetime),
             touch: None,
+            rotary: None,
         })
+    }
+
+    /// Wheel steps keep their own paced tail: they never expand into a burst, they are
+    /// capped at `ROTARY_MAX_PENDING`, and a reversal drops the old direction instead of
+    /// sending it first. Queue position is the only state, so the writer stays single.
+    fn enqueue_rotary(&self, code: u64) -> bool {
+        let now = std::time::Instant::now();
+        let dir = code as u8;
+        let mut queue = self.input_queue.lock();
+        if self.stop.is_retired() { return false; }
+        let last = queue.iter().rev().find_map(|entry| entry.rotary);
+        if let Some(last) = last.filter(|last| last.dir != dir) {
+            let cleared = queue.iter().filter(|entry| entry.rotary.is_some()).count();
+            queue.retain(|entry| entry.rotary.is_none());
+            crate::emit_hid_log(&format!(
+                "CARWITH-KNOB: reverse {}->{} cleared={cleared}", last.dir, dir));
+        }
+        let recent = queue.iter().rev()
+            .filter(|entry| entry.rotary.is_some_and(|r| now.duration_since(r.queued_at) < ROTARY_BURST_WINDOW))
+            .take(2).count();
+        let interval = if recent >= 2 { ROTARY_BURST } else { ROTARY_SLOW };
+        if last.is_some_and(|last| last.interval != interval) {
+            crate::emit_hid_log(&format!(
+                "CARWITH-KNOB: interval={}ms dir={dir}", interval.as_millis()));
+        }
+        let mut dropped = 0;
+        while queue.iter().filter(|entry| entry.rotary.is_some()).count() >= ROTARY_MAX_PENDING {
+            let Some(index) = queue.iter().position(|entry| entry.rotary.is_some()) else { break; };
+            queue.remove(index);
+            dropped += 1;
+        }
+        if dropped != 0 {
+            crate::emit_hid_log(&format!(
+                "CARWITH-KNOB: drop oldest={dropped} cap={ROTARY_MAX_PENDING} interval={}ms", interval.as_millis()));
+        }
+        let mut body = Vec::new();
+        proto::varint(&mut body, 1, code);
+        queue.push(QueuedControl {
+            bytes: build_cmd_frame(CTRL_CAR_HARD_KEY_CODE, &body),
+            expires: Some(now + Duration::from_secs(1)),
+            touch: None,
+            rotary: Some(Rotary { dir, interval, queued_at: now }),
+        });
+        true
     }
     fn enqueue_control(&self, value:QueuedControl) -> bool {
         let mut queue=self.input_queue.lock();
@@ -697,7 +761,12 @@ impl CarLifeHub {
             CONSOLE_NEXT => SELECTOR_NEXT,
             _ => return false,
         };
-        if !self.queue_hard_key(code, Duration::from_secs(1)) {
+        let queued = if matches!(code, SELECTOR_PREVIOUS | SELECTOR_NEXT) {
+            self.enqueue_rotary(code)
+        } else {
+            self.queue_hard_key(code, Duration::from_secs(1))
+        };
+        if !queued {
             crate::emit_hid_log("CARWITH-KEY: CTRL queue closed");
         }
         // The input belongs to this source even when its CTRL writer has closed.

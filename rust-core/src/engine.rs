@@ -880,6 +880,10 @@ async fn audio_pump(
     let mut sent_packets: u64 = 0;
     let mut audio_errors: u64 = 0;
     let mut mixed_generation = None;
+    // Receiver takes are visible only as an ownership flip; keep the boundary and its
+    // cost so the log shows how long the car held our audio and how much was dropped.
+    let mut previous_main_owned: Option<bool> = None;
+    let mut main_lost_at: Option<std::time::Instant> = None;
     let mut rate_mark = std::time::Instant::now();
     const MAX_TICK_SAMPLES: usize = SPF * 2 * (1 + crate::audio_pacing::MAX_RECOVERY_BLOCKS);
     let mut mixed = [0i16; MAX_TICK_SAMPLES];
@@ -1247,6 +1251,20 @@ async fn audio_pump(
                     .and_then(|_| auxiliary.flush_playback_generation());
                 let now=tokio::time::Instant::now();
                 let main_owned = out.as_ref().is_some_and(AudioOut::owns_audio);
+                let regained_main = previous_main_owned == Some(false) && main_owned;
+                if previous_main_owned != Some(main_owned) {
+                    if let Some(audio) = out.as_ref() {
+                        let blocked = audio.blocked_samples();
+                        if main_owned {
+                            let held = main_lost_at.take().map(|at| at.elapsed().as_millis()).unwrap_or(0);
+                            emit_log(&format!("AUDIO-OWNER: phone regained held={held}ms blocked_samples={blocked}"));
+                        } else {
+                            main_lost_at = Some(std::time::Instant::now());
+                            emit_log(&format!("AUDIO-OWNER: receiver took main audio blocked_samples={blocked}"));
+                        }
+                    }
+                    previous_main_owned = Some(main_owned);
+                }
                 let defer_voice = hold_mixed_voice && !main_owned;
                 voice.update_hold(now, defer_voice);
                 let wake_ns = crate::timing::monotonic_nanos();
@@ -1273,7 +1291,9 @@ async fn audio_pump(
                 pacing.costs.wake.observe(crate::audio_pacing::StageSpan::from_end(
                     wake_ns, late.as_nanos(), crate::audio_pacing::thread_id()));
                 pacing.recovered += recovered as u64;
-                let mut dropped_media = false;
+                // A regained grant restarts the media mix mid-stream; arm the existing
+                // short fade so the first block after the car's prompt does not click.
+                let mut dropped_media = regained_main;
                 if skipped>0 {
                     if realtime {
                         media_mix.drain(..discard * 2);

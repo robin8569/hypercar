@@ -1018,7 +1018,10 @@ impl AudioOut {
         if !fresh || !self.owns_audio() {
             self.blocked_samples = self.blocked_samples.saturating_add(frames.len() as u64);
             self.marker_pending = true;
-            if self.is_aac() { self.aac.take(); self.aac_needs_reset = true; }
+            // Keep the AAC codec alive across a borrowed main audio: dropping and rebuilding
+            // it made every receiver take/return click and re-prime. Only the partial frame
+            // is discarded so the resume starts on a clean boundary under a marker.
+            if let Some(encoder) = self.aac.as_mut() { encoder.flush(); }
             if let Some(encoder)=self.opus.as_mut() { encoder.reset()?; }
             return Ok(());
         }
