@@ -94,17 +94,24 @@ pub trait TlvTransport {
     fn exchange(&mut self, path: &str, body: &[u8]) -> Result<Vec<u8>, String>;
 }
 
+/// pair-setup M6 的结果：接收端长期公钥 + 接收端自报身份标识。
+/// 身份标识与公钥一起进入本地配对记录，用于后续识别“车机换了一套身份”。
+pub struct PairSetupResult {
+    pub key: [u8; 32],
+    pub identifier: Vec<u8>,
+}
+
 /// AirPlay `/pair-setup` 客户端（M1/M3/M5）：固定码 SRP-6a
 /// （"Pair-Setup"/"3939"）之后在加密信封里交换长期 ed25519 公钥。
 pub struct PairSetupClient;
 
 impl PairSetupClient {
-    /// 完整 M1..M6；成功返回接收端长期 ed25519 公钥（32B，M6 信封里带出）。
+    /// 完整 M1..M6；成功返回接收端长期公钥与身份标识（都在 M6 信封里带出）。
     pub fn run<T: TlvTransport>(
         identity: &ControllerIdentity,
         transport: &mut T,
         log: &dyn Fn(&str),
-    ) -> Result<[u8; 32], String> {
+    ) -> Result<PairSetupResult, String> {
         // M1: 请求 SRP 参数（Method=None + State=1，对照 catplay PairSetup::start）
         let request = tlv8::encode(&[
             Item {
@@ -269,7 +276,7 @@ impl PairSetupClient {
             valid
         ));
         if !valid { return Err(RECEIVER_PROOF_REJECTED.into()); }
-        Ok(receiver_public)
+        Ok(PairSetupResult { key: receiver_public, identifier: receiver_id.clone() })
     }
 }
 
@@ -278,6 +285,17 @@ impl PairSetupClient {
 pub struct PairVerifyClient;
 
 pub(crate) const RECEIVER_PROOF_REJECTED: &str = "invalid receiver identity proof";
+/// 本地已固定（pin）的接收端身份与本轮对端不一致：车机侧重新生成了 AirPlay 身份
+/// （复位/升级后配对记录丢失或重建）。这是可恢复状态：归档旧记录后重新 pair-setup。
+pub(crate) const RECEIVER_IDENTITY_ROTATED: &str = "receiver identity rotated (head unit reset)";
+/// 验证对端身份证明时，本地是否有可比对的已知身份。
+#[derive(Clone, Copy)]
+enum Expectation<'a> {
+    /// 只有临时取自 /info 的公钥：任何签名不匹配都按硬失败处理。
+    Strict,
+    /// 来自本地配对记录（按接收端蓝牙身份归档）：不匹配即判定身份已变化。
+    Pinned { identifier: Option<&'a [u8]> },
+}
 
 /// 控制通道密钥：write_key 是我们**发出**方向，read_key 是我们**接收**方向
 /// （对照接收端实现：接收端 readKey = "Control-Write-…"，即我们发出的方向）。
@@ -305,6 +323,17 @@ impl ReceiverProof {
         <&[u8; 64]>::try_from(self.signature.as_slice())
             .is_ok_and(|signature| crypto::ed25519_verify(public_key, &self.signed, signature))
     }
+
+    /// 接收端身份标识的可落盘形式：仅当是 UTF-8、无控制字符且长度合理时才返回。
+    pub(crate) fn identifier_text(&self) -> Option<String> {
+        receiver_identifier_text(&self.identifier)
+    }
+}
+
+fn receiver_identifier_text(id: &[u8]) -> Option<String> {
+    if id.is_empty() || id.len() > 256 { return None; }
+    let text = String::from_utf8(id.to_vec()).ok()?;
+    text.chars().all(|c| !c.is_control()).then_some(text)
 }
 
 impl PairVerifyClient {
@@ -317,7 +346,20 @@ impl PairVerifyClient {
         log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
         let key = receiver_static_public.ok_or("pair-verify: no authenticated receiver key")?;
-        Self::exchange(identity, transport, Some(key), log)
+        Self::exchange(identity, transport, Some(key), Expectation::Strict, log)
+    }
+
+    /// 已固定接收端的快路径。签名不匹配时不再当成普通失败，而是判定“车机身份已变化”，
+    /// 交给上层归档旧记录并重新 pair-setup（identifier 是本地记录里存过的身份标识）。
+    pub fn run_pinned<T: TlvTransport>(
+        identity: &ControllerIdentity,
+        transport: &mut T,
+        receiver_static_public: &[u8; 32],
+        identifier: Option<&[u8]>,
+        log: &dyn Fn(&str),
+    ) -> Result<ControlKeys, String> {
+        Self::exchange(identity, transport, Some(receiver_static_public),
+            Expectation::Pinned { identifier }, log)
     }
 
     /// An old pairing record can defer M2 verification until encrypted session /info.
@@ -325,12 +367,12 @@ impl PairVerifyClient {
     pub(crate) fn begin_legacy_migration<T: TlvTransport>(
         identity: &ControllerIdentity, transport: &mut T, log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
-        Self::exchange(identity, transport, None, log)
+        Self::exchange(identity, transport, None, Expectation::Strict, log)
     }
 
     fn exchange<T: TlvTransport>(
         identity: &ControllerIdentity, transport: &mut T, receiver_static_public: Option<&[u8; 32]>,
-        log: &dyn Fn(&str),
+        expectation: Expectation<'_>, log: &dyn Fn(&str),
     ) -> Result<ControlKeys, String> {
         // M1: 临时 X25519 公钥
         let ephemeral = X25519KeyPair::generate();
@@ -398,7 +440,16 @@ impl PairVerifyClient {
         }
         if let Some(static_public) = receiver_static_public {
             if !receiver.verifies(static_public) {
-                return Err(reject_proof("signature_invalid", "receiver_signature_mismatch"));
+                return Err(match expectation {
+                    Expectation::Strict => reject_proof("signature_invalid", "receiver_signature_mismatch"),
+                    Expectation::Pinned { identifier } => {
+                        let id_match = identifier == Some(receiver_id.as_slice());
+                        log(&format!(
+                            "pair-verify M2: pinned identity proof no longer matches id_match={id_match}"
+                        ));
+                        RECEIVER_IDENTITY_ROTATED.to_owned()
+                    }
+                });
             }
             log("pair-verify: receiver signature verified");
         }
@@ -594,6 +645,30 @@ mod verify_tests {
         let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
         let mut receiver = Receiver::new();
         assert_m2_diagnosis(&identity, &mut receiver, pair.public, "signature_invalid", "receiver_signature_mismatch");
+    }
+
+    #[test]
+    fn a_pinned_receiver_key_change_is_reported_as_rotation_so_the_caller_can_repair() {
+        let pair = Ed25519KeyPair::generate();
+        let identity = ControllerIdentity { pairing_id: "controller".into(), private_key: pair.private, public_key: pair.public };
+        let mut receiver = Receiver::new(); // 新的长期密钥，模拟车机重启后重新生成身份
+        let stale = Ed25519KeyPair::generate();
+        let logs = RefCell::new(Vec::new());
+        let error = PairVerifyClient::run_pinned(&identity, &mut receiver, &stale.public,
+            Some(b"test-receiver"), &|line| logs.borrow_mut().push(line.to_owned())).unwrap_err();
+        assert_eq!(error, RECEIVER_IDENTITY_ROTATED);
+        assert!(!receiver.saw_m3);
+        assert_eq!(logs.into_inner(), ["pair-verify M2: pinned identity proof no longer matches id_match=true".to_owned()]);
+    }
+
+    #[test]
+    fn receiver_identifiers_only_persist_when_they_are_readable_text() {
+        assert_eq!(receiver_identifier_text(b"bb9c911f-4ade-4575-9c29-682d8a18a43d").as_deref(),
+            Some("bb9c911f-4ade-4575-9c29-682d8a18a43d"));
+        assert_eq!(receiver_identifier_text(b""), None);
+        assert_eq!(receiver_identifier_text(b"\x01\x02"), None);
+        assert_eq!(receiver_identifier_text(&[0x41; 257]), None);
+        assert_eq!(receiver_identifier_text(&[0xff, 0xfe]), None);
     }
 
     #[test]

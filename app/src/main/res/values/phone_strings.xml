@@ -430,4 +430,7 @@
     <string name="phone_feedback_device_summary">"%1$s (device=%2$s%3$s) | Android %4$s (SDK %5$d) | System version %6$s%7$s"</string>
     <string name="phone_feedback_environment_summary">"HyperCar %1$s | %2$s"</string>
     <string name="phone_feedback_target">"Target head unit: %1$s (profile %2$s)"</string>
+    <string name="phone_pairing_rotation_title">"Head unit identity was reset"</string>
+    <string name="phone_pairing_rotation_body">"The head unit generated a new AirPlay identity after restarting, so the old pairing on this phone no longer matched. The old record has been archived and this phone re-paired automatically; no manual unpairing is needed."</string>
+    <string name="phone_pairing_rotation_dismiss">"Got it"</string>
 </resources>

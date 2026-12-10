@@ -679,9 +679,34 @@ class WifiJoiner(
             diagnose("$prefix phase=bind result=android_exception exception=${error.javaClass.simpleName}")
             return false
         }
-        if (ok) boundNetwork.set(network)
-        diagnose("$prefix phase=bind result=${if (ok) "ok" else "android_refused"}")
+        if (ok) {
+            boundNetwork.set(network)
+            diagnose("$prefix phase=bind result=ok")
+        } else diagnose("$prefix phase=bind result=android_refused detail=${refusalDetail(network)}")
         ok
+    }
+
+    /**
+     * `bindProcessToNetwork` 只返回布尔值，没有系统侧原因。这里把同步可读的状态一次记全，
+     * 便于现场判断拒绝到底是「网络已不可用」「能力不符」还是「本进程已绑在别的网络」。
+     */
+    private fun refusalDetail(network: Network): String = try {
+        val caps = connectivityManager.getNetworkCapabilities(network)
+        val link = connectivityManager.getLinkProperties(network)
+        val flags = buildList {
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) add("wifi")
+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) add("internet")
+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) add("validated")
+            if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) == false) add("restricted")
+        }.joinToString(",").ifEmpty { "none" }
+        val bound = connectivityManager.boundNetworkForProcess?.networkHandle ?: 0L
+        "bound_process=#$bound caps={$flags} if=${link?.interfaceName ?: "-"} " +
+            "addrs=${link?.linkAddresses?.size ?: 0} gw=${link?.routes?.size ?: 0} " +
+            "all=${runCatching {
+                connectivityManager.allNetworks.take(6).joinToString("/") { "#${it.networkHandle}" }
+            }.getOrDefault("")}"
+    } catch (error: RuntimeException) {
+        "unavailable exception=${error.javaClass.simpleName}"
     }
 
     /** Ordinary cleanup keeps a delivered Wi-Fi request even if onAvailable just raced teardown. */

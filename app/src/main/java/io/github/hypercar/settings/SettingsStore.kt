@@ -201,6 +201,12 @@ object SettingsStore {
         p().edit().putString(key, io.github.hypercar.net.CarWifiApMemory.encode(ap)).apply()
     }
 
+    /** 本轮入网被判「不可绑定」：清除该车机的 AP 记忆，下一轮按从零入网走。 */
+    internal fun forgetCarHotspotAp(receiver: String?, ssid: String) {
+        val key = io.github.hypercar.net.CarWifiApMemory.key(receiver, ssid) ?: return
+        if (p().contains(key)) p().edit().remove(key).apply()
+    }
+
     /**
      * 配对身份（AirPlay pair-setup 的长期身份）**备份**，格式与 `controller_identity.txt` 相同：
      * `pairingId hex私钥`。

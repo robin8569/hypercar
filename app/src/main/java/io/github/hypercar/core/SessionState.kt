@@ -67,6 +67,11 @@ data class SessionSnapshot(
     val lastExportPath: String? = null,
     /** 最近日志（环形缓冲，供「诊断」页展示，无需 adb）。 */
     val recentLogs: List<String> = emptyList(),
+    /**
+     * 车机侧重新生成了 AirPlay 身份（重启/复位后配对记录丢失）：旧记录已归档，
+     * 本轮已自动按新身份重新配对。非空即提示，用户确认后清空。
+     */
+    val pairingRotation: String? = null,
 ) {
     internal fun receiverTargetFor(source: String): VideoReceiverTarget? =
         receiverVideoTarget?.takeIf { it.source == source && (link is LinkState.Connected || link is LinkState.Negotiating) }

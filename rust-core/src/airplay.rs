@@ -282,8 +282,11 @@ async fn negotiate_connection(
 
     let mut shared_secret: Option<[u8; 32]> = None;
     let mut m2pro_receiver = None;
-    let mut pair_setup_key = None;
+    let mut pair_setup_key: Option<(u64, [u8; 32], Vec<u8>)> = None;
     let mut verified_receiver_key = None;
+    let mut verified_receiver_id: Option<String> = None;
+    // 车机侧重新生成了 AirPlay 身份：旧记录已归档，本轮改走 pair-setup 重配。
+    let mut rotated_from_fp: Option<String> = None;
 
     // 与**这个接收端**是否配对过：pair-verify 只能验证"已存在的配对"。
     // 对 WinPlay/DiPlay 这类全新接收端，我们此前直接跳过快路径 verify，对方根本没有我们的
@@ -313,7 +316,7 @@ async fn negotiate_connection(
     let paired_bluetooth = receiver_tag != legacy_receiver_tag &&
         (std::path::Path::new(&paired_marker).is_file() || p.receiver_previously_connected);
     let attributable_key = |key: &[u8; 32]| legacy_key_matches(&p.identity_path, key, paired_bluetooth);
-    let verification_key = prior_key.or_else(|| receiver_pk.filter(|key| migrate && attributable_key(key)));
+    let mut verification_key = prior_key.or_else(|| receiver_pk.filter(|key| migrate && attributable_key(key)));
     let key_source = if saved_pin.is_some() { "saved_pin" }
         else if prior_key.is_some() { "m2pro_pin" }
         else if verification_key.is_some() { "legacy_info" }
@@ -335,9 +338,18 @@ async fn negotiate_connection(
 
     // 2a. 快路径：只在本机与这个接收端配对过时才直接 verify
     if paired_before && (verification_key.is_some() || migrate) {
+        // 本车型的记录里带着接收端身份标识：用 pin 的结果去比，才能把“车机换了身份”
+        // 和“普通验签失败”区分开（后者仍按硬失败处理，不做静默重配）。
+        let pinned_id = saved_pin
+            .as_ref()
+            .filter(|pin| verification_key == Some(pin.key))
+            .and_then(|pin| pin.id.as_ref())
+            .map(|id| id.as_bytes());
         let mut transport = RtspTransport::new(&channel);
         let verified = if migrate && verification_key.is_none() {
             PairVerifyClient::begin_legacy_migration(&identity, &mut transport, &pair_log)
+        } else if let (Some(key), true) = (verification_key.as_ref(), saved_pin.is_some()) {
+            PairVerifyClient::run_pinned(&identity, &mut transport, key, pinned_id, &pair_log)
         } else {
             PairVerifyClient::run(&identity, &mut transport, verification_key.as_ref(), &pair_log)
         };
@@ -351,24 +363,46 @@ async fn negotiate_connection(
                     emit_auth_log("AIRPLAY: saved receiver signature verified");
                 }
                 verified_receiver_key = verification_key;
+                verified_receiver_id = keys.receiver.identifier_text();
                 shared_secret = Some(keys.shared_secret);
                 if p.m2pro_bluetooth_handoff { m2pro_receiver = Some(keys.receiver); }
             }
             Err(e) => {
-                if e == crate::pairing::RECEIVER_PROOF_REJECTED { return Err(e); }
-                emit_auth_log(&format!(
-                    "PAIR: pair-verify 未通过（{e}）——按真 iPhone 逻辑先做 pair-setup 注册本机"
-                ));
-                // 失败会污染这条连接的状态机：换一条新的再做 pair-setup
-                match factory.open_tcp(&p.car_ip, p.airplay_port, 5_000) {
-                    Some(stream) => {
-                        let (r, w) = stream.into_split();
-                        let (fresh, rx) = spawn_control(r, w);
-                        channel = fresh;
-                        control_inbound = rx;
-                        emit_auth_log("PAIR: 已换新控制连接");
+                if e == crate::pairing::RECEIVER_IDENTITY_ROTATED {
+                    // 证据：本地记录的公钥验不过本轮身份证明，而车机仍正常应答 M2。
+                    // 判定为车机侧重新生成身份，归档旧记录后在本轮内重新 pair-setup。
+                    let old_fp = verification_key.as_ref().map(receiver_key_fingerprint);
+                    archive_rotated_pin(&paired_marker, old_fp.as_deref(), &pair_log);
+                    rotated_from_fp = old_fp;
+                    verification_key = None;
+                    emit_auth_log("PAIR: 车机身份已变化——旧配对已归档，改走 pair-setup 重新配对");
+                    match factory.open_tcp(&p.car_ip, p.airplay_port, 5_000) {
+                        Some(stream) => {
+                            let (r, w) = stream.into_split();
+                            let (fresh, rx) = spawn_control(r, w);
+                            channel = fresh;
+                            control_inbound = rx;
+                            emit_auth_log("PAIR: 已换新控制连接");
+                        }
+                        None => emit_auth_log("PAIR: ⚠ 新控制连接打开失败，沿用旧连接"),
                     }
-                    None => emit_auth_log("PAIR: ⚠ 新控制连接打开失败，沿用旧连接"),
+                } else if e == crate::pairing::RECEIVER_PROOF_REJECTED {
+                    return Err(e);
+                } else {
+                    emit_auth_log(&format!(
+                        "PAIR: pair-verify 未通过（{e}）——按真 iPhone 逻辑先做 pair-setup 注册本机"
+                    ));
+                    // 失败会污染这条连接的状态机：换一条新的再做 pair-setup
+                    match factory.open_tcp(&p.car_ip, p.airplay_port, 5_000) {
+                        Some(stream) => {
+                            let (r, w) = stream.into_split();
+                            let (fresh, rx) = spawn_control(r, w);
+                            channel = fresh;
+                            control_inbound = rx;
+                            emit_auth_log("PAIR: 已换新控制连接");
+                        }
+                        None => emit_auth_log("PAIR: ⚠ 新控制连接打开失败，沿用旧连接"),
+                    }
                 }
             }
         }
@@ -381,12 +415,12 @@ async fn negotiate_connection(
         {
             let mut transport = RtspTransport::new(&channel);
             match PairSetupClient::run(&identity, &mut transport, &pair_log) {
-                Ok(public_key) => {
-                    if verification_key.is_some_and(|saved| saved != public_key) {
+                Ok(result) => {
+                    if verification_key.is_some_and(|saved| saved != result.key) {
                         return Err("pair-setup: saved receiver public key mismatch".into());
                     }
                     emit_auth_log("PAIR: ✓ pair-setup 完成（长期公钥已交换）");
-                    pair_setup_key = Some((channel.trace_id(), public_key));
+                    pair_setup_key = Some((channel.trace_id(), result.key, result.identifier));
                 }
                 Err(e) => {
                     match transport.initial_status {
@@ -399,7 +433,9 @@ async fn negotiate_connection(
                             pairing_unsupported = true;
                             emit_auth_log("PAIR: initial pair-setup endpoint unsupported on unpaired receiver");
                         }
-                        _ => return Err(e),
+                        _ => return Err(if rotated_from_fp.is_some() {
+                            format!("车机身份已重置；自动重新配对失败：{e}")
+                        } else { e }),
                     }
                 }
             }
@@ -420,17 +456,20 @@ async fn negotiate_connection(
 
         if !pairing_unsupported {
             let mut transport = RtspTransport::new(&channel);
-            let key = verification_key.or(pair_setup_key.map(|(_, key)| key));
+            let key = verification_key.or(pair_setup_key.as_ref().map(|(_, key, _)| *key));
             match PairVerifyClient::run(&identity, &mut transport, key.as_ref(), &pair_log) {
                 Ok(keys) => {
                     channel.set_cipher(ControlCipher::new(keys.read_key, keys.write_key));
                     emit_auth_log("AIRPLAY: ✓ pair-verify 完成，控制通道已加密");
                     verified_receiver_key = key;
+                    verified_receiver_id = keys.receiver.identifier_text();
                     shared_secret = Some(keys.shared_secret);
                     if p.m2pro_bluetooth_handoff { m2pro_receiver = Some(keys.receiver); }
                 }
                 Err(e) => {
-                    return Err(e);
+                    return Err(if rotated_from_fp.is_some() && e != crate::pairing::RECEIVER_PROOF_REJECTED {
+                        format!("车机身份已重置；自动重新配对失败：{e}")
+                    } else { e });
                 }
             }
         }
@@ -439,7 +478,7 @@ async fn negotiate_connection(
     // Pairing retries above can replace the control connection. Bind the URI only to
     // the final channel; every shared stream/cleanup then reuses it without another ID.
     install_session_uri(&channel,&p.car_ip)?;
-    let m2pro_link_key = pair_setup_key.filter(|(id, _)| *id == channel.trace_id()).map(|(_, key)| key)
+    let m2pro_link_key = pair_setup_key.as_ref().filter(|(id, _, _)| *id == channel.trace_id()).map(|(_, key, _)| *key)
         .or(receiver_pk.filter(|_| early_connection == channel.trace_id()));
     let m2pro_endpoint = !p.desktop_receiver &&
         (early_connection != channel.trace_id() || use_box_bootstrap(true, &info)) &&
@@ -490,14 +529,21 @@ async fn negotiate_connection(
     if shared_secret.is_some() {
         let pin = verified_receiver_key.map(|key| PairingPin {
             key, mfi: box_bootstrap || p.mbux_screen_bootstrap || saved_pin.as_ref().is_some_and(|pin| pin.mfi),
+            id: verified_receiver_id.clone(),
         });
         if pin != saved_pin || !std::path::Path::new(&paired_marker).exists() {
             save_pairing_marker(std::path::Path::new(&paired_marker), pin.as_ref())?;
             if let Some(pin) = &pin {
-                emit_auth_log(&format!("PAIR: receiver key RTSP#{} stage=pin_stored key_fp={} {}", channel.trace_id(),
+                emit_auth_log(&format!("PAIR: receiver key RTSP#{} stage=pin_stored key_fp={} id={} {}", channel.trace_id(),
                     receiver_key_fingerprint(&pin.key),
+                    if pin.id.is_some() { "stored" } else { "absent" },
                     receiver_info_key_diagnostics(session_info.fresh.then_some(&info), Some(&pin.key))));
             }
+        }
+        if let Some(old_fp) = rotated_from_fp.as_deref() {
+            let new_fp = verified_receiver_key.as_ref().map(receiver_key_fingerprint).unwrap_or_else(|| "none".to_owned());
+            emit_state("pairing_rotated", &format!(
+                "车机身份已重置（旧 key_fp={old_fp}），已按新身份重新配对（新 key_fp={new_fp}）"));
         }
     }
 
@@ -3689,7 +3735,7 @@ mod display_size_tests {
     #[test]
     fn receiver_key_diagnostics_correlate_the_saved_pin_and_info_without_exposing_keys() {
         let path = std::env::temp_dir().join(format!("hypercar-pair-diagnostics-{}", uuid::Uuid::new_v4()));
-        let original = PairingPin { key: [0x42; 32], mfi: false };
+        let original = PairingPin { key: [0x42; 32], mfi: false, id: None };
         save_pairing_marker(&path, Some(&original)).unwrap();
         let bytes_before = std::fs::read(&path).unwrap();
         let saved = read_pairing_pin(&path).unwrap().unwrap();
@@ -3723,16 +3769,49 @@ mod display_size_tests {
         save_pairing_marker(&path, None).unwrap();
         assert!(read_pairing_pin(&path).unwrap().is_none());
         for mfi in [false, true] {
-            let pin = PairingPin { key: [17; 32], mfi };
+            let pin = PairingPin { key: [17; 32], mfi, id: None };
             save_pairing_marker(&path, Some(&pin)).unwrap();
             assert!(read_pairing_pin(&path).unwrap().as_ref() == Some(&pin));
         }
-        assert!(save_pairing_marker(&path, Some(&PairingPin { key: [99; 32], mfi: true })).is_err());
-        save_pairing_marker(&path, Some(&PairingPin { key: [17; 32], mfi: false })).unwrap();
+        assert!(save_pairing_marker(&path, Some(&PairingPin { key: [99; 32], mfi: true, id: None })).is_err());
+        save_pairing_marker(&path, Some(&PairingPin { key: [17; 32], mfi: false, id: None })).unwrap();
         assert!(read_pairing_pin(&path).unwrap().unwrap().mfi);
         std::fs::write(&path, b"truncated").unwrap();
         assert!(read_pairing_pin(&path).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_saved_pin_backfills_the_receiver_identity_without_dropping_the_mfi_flag() {
+        let path = std::env::temp_dir().join(format!("hypercar-pair-id-{}", uuid::Uuid::new_v4()));
+        save_pairing_marker(&path, Some(&PairingPin { key: [7; 32], mfi: false, id: None })).unwrap();
+        assert_eq!(read_pairing_pin(&path).unwrap().unwrap().id, None);
+        save_pairing_marker(&path, Some(&PairingPin { key: [7; 32], mfi: true, id: Some("bb9c911f".into()) })).unwrap();
+        let saved = read_pairing_pin(&path).unwrap().unwrap();
+        assert_eq!(saved.id.as_deref(), Some("bb9c911f"));
+        assert!(saved.mfi);
+        // 第二次成功后只补 id：记录不再被重写（避免每次连接都落盘）
+        let before = std::fs::read(&path).unwrap();
+        save_pairing_marker(&path, Some(&PairingPin { key: [7; 32], mfi: true, id: Some("bb9c911f".into()) })).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn archiving_a_rotated_pin_keeps_the_file_for_audit() {
+        let path = std::env::temp_dir().join(format!("hypercar-pair-rot-{}", uuid::Uuid::new_v4()));
+        save_pairing_marker(&path, Some(&PairingPin { key: [3; 32], mfi: true, id: Some("old".into()) })).unwrap();
+        let logs = std::cell::RefCell::new(Vec::new());
+        archive_rotated_pin(&path.to_string_lossy(), Some("0303030303030303"), &|line| logs.borrow_mut().push(line.to_owned()));
+        assert!(!path.exists());
+        let archived: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(
+                &format!("{}.rotated-", path.file_name().unwrap().to_string_lossy())))
+            .collect();
+        assert_eq!(archived.len(), 1);
+        std::fs::remove_file(archived[0].path()).unwrap();
+        assert!(logs.borrow()[0].contains("0303030303030303"));
     }
     #[test]
     fn pixel_dimensions_take_precedence_over_legacy_fields() {
@@ -4219,6 +4298,10 @@ fn credential_tag<'a>(receiver_id: Option<&'a str>, fallback: &'a str) -> &'a st
 struct PairingPin {
     key: [u8; 32],
     mfi: bool,
+    /// 接收端 AirPlay 身份标识（pair-setup M6 / pair-verify M2 信封里的 identifier）。
+    /// 旧版本的记录没有这一项；下次成功连接后会补写，用于识别“车机身份已重置”。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
 }
 
 fn permits_legacy_pairing(profile: &str, feature_mask: Option<i64>, initial_status: Option<u16>, has_pairing_evidence: bool) -> bool {
@@ -4283,8 +4366,19 @@ fn save_pairing_marker(path: &std::path::Path, pin: Option<&PairingPin>) -> Resu
         let Some(proposed) = pin.filter(|proposed| proposed.key == current.key) else {
             return Err("saved receiver key changed while pairing".into());
         };
-        if current.mfi || !proposed.mfi { return Ok(()); }
+        // mfi 只升不降；id 允许补写（旧版本记录没有身份标识，成功连接后补上）。
+        let merged = PairingPin {
+            key: current.key,
+            mfi: current.mfi || proposed.mfi,
+            id: proposed.id.clone().or_else(|| current.id.clone()),
+        };
+        if merged == current { return Ok(()); }
+        return write_pairing_pin(path, Some(&merged));
     }
+    write_pairing_pin(path, pin)
+}
+
+fn write_pairing_pin(path: &std::path::Path, pin: Option<&PairingPin>) -> Result<(), String> {
     let record = match pin {
         Some(pin) => serde_json::to_vec(pin).map_err(|e| e.to_string())?,
         None => b"1".to_vec(),
@@ -4293,6 +4387,18 @@ fn save_pairing_marker(path: &std::path::Path, pin: Option<&PairingPin>) -> Resu
     let result = std::fs::write(&temporary, record).and_then(|_| std::fs::rename(&temporary, path));
     if result.is_err() { let _ = std::fs::remove_file(temporary); }
     result.map_err(|e| format!("saving receiver pairing: {e}"))
+}
+
+/// 把过期记录改名保留（审计），而不是静默删除：重配失败时还能看出原来的 key_fp。
+fn archive_rotated_pin(path: &str, old_fp: Option<&str>, log: &dyn Fn(&str)) {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let archived = format!("{path}.rotated-{stamp}");
+    match std::fs::rename(path, &archived) {
+        Ok(()) => log(&format!("旧配对记录已归档（旧 key_fp={}）：{archived}",
+            old_fp.unwrap_or("unknown"))),
+        Err(e) => log(&format!("旧配对记录归档失败（{e}），继续按新身份重配")),
+    }
 }
 
 async fn fetch_info(channel: &Arc<RtspChannel>, fields: Vec<(&str, Value)>, bmw_session_info: bool) -> Result<Value, String> {

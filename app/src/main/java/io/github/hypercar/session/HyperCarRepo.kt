@@ -158,6 +158,57 @@ object HyperCarRepo {
         if (releasedBlockedLease) wifiReconnectMonitor?.signals?.signal()
     }
 
+    /**
+     * 绑定被系统拒绝（bindProcessToNetwork=false）时的彻底重置。
+     *
+     * 12-10 现场：旧行为是「入网未完成也保留系统已建立的热点连接」，于是下一轮又复用同一个
+     * 绑不上的网络，连试 4 次全部 android_refused。这里改为撤销本轮请求
+     * （keepConnected=false → 系统撤掉我们建立的关联）、放掉保留租约、清掉该车机 AP 记忆，
+     * 让下一轮按「手机没连过、从零入网」走——日志里唯一成功的场景正是这种冷态。
+     */
+    private fun resetRefusedHotspot(source: String, handle: Long, ssid: String?) {
+        val request = wifiJoiner
+        val retained = request?.let(wifiRecoveryLease::isRetained) == true
+        val releasedHandle = request?.let { runCatching { it.release(keepConnected = false)?.networkHandle }.getOrNull() } ?: 0L
+        request?.let(hotspotHandoff::clear)
+        runCatching { releaseRetainedWifi() }
+        if (wifiJoiner === request) wifiJoiner = null
+        boundNetwork = null
+        joinedNetwork = null
+        joinedSsid = null
+        unverifiedInvitationNetwork = null
+        val peer = wifiReceiverMac ?: PairingEvidence.receiverKey(currentBluetoothHotspot(connectionAttemptId)?.peer)
+        SettingsStore.forgetCarHotspotAp(peer, ssid.orEmpty())
+        log("WIFI-RESET: source=$source handle=#$handle 绑定被拒 → 撤销本轮热点请求" +
+            "（retained=$retained released=#$releasedHandle）并清除该车机 AP 记忆，下一轮从零入网")
+    }
+
+    /**
+     * D：bind 被拒时把系统侧一帧证据带进导出日志（仅 Shizuku 就绪时；读不到就只记 App 侧状态）。
+     */
+    private suspend fun captureWifiBindSystemLog(context: Context, network: Network) {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val link = runCatching { cm?.getLinkProperties(network) }.getOrNull()
+        val ready = runCatching { ShizukuTools.isReady }.getOrDefault(false)
+        log("WIFI-DIAG: handle=#${network.networkHandle} bound_process=#${cm?.boundNetworkForProcess?.networkHandle ?: 0} " +
+            "if=${link?.interfaceName ?: "-"} addrs=${link?.linkAddresses?.size ?: 0} shizuku=$ready")
+        if (!ready) return
+        val dump = runCatching {
+            ShizukuTools.exec("timeout 3 logcat -d -t 150 -v time -s ConnectivityService:V netd:V WifiNetworkFactory:V", 4_500)
+        }.getOrNull() ?: return
+        if (dump.code != 0) {
+            log("WIFI-DIAG: 系统日志不可用 code=${dump.code}")
+            return
+        }
+        val hits = dump.out.lineSequence()
+            .filter { line ->
+                listOf("bindProcess", "bind ", "netId", "permission", "denied", "not allowed", "socket").any { it in line }
+            }
+            .take(12).toList()
+        if (hits.isEmpty()) log("WIFI-DIAG: 系统日志无绑定相关行（总行=${dump.out.lineSequence().count()}）")
+        else hits.forEach { log("WIFI-DIAG-SYS: ${it.trim().take(200)}") }
+    }
+
     /** Caller holds autoConnectChanges; adoption never withdraws the physical association. */
     private fun adoptRetainedWifi(network: Network, peer: String?, confirmedBluetoothHotspot: Boolean = false): Boolean {
         val request = wifiJoiner ?: return true
@@ -1308,6 +1359,11 @@ object HyperCarRepo {
     suspend fun resetPairingIdentity(mac: String): String = resetPairingData(mac)
 
     suspend fun resetAllPairingIdentities(): String = resetPairingData(null)
+
+    /** 用户已确认「车机身份重置」提示：只清提示，不碰配对记录（核心层已归档旧记录并完成重配）。 */
+    fun dismissPairingRotation() {
+        _snapshots.update { if (it.pairingRotation == null) it else it.copy(pairingRotation = null) }
+    }
 
     private suspend fun resetPairingData(mac: String?): String = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val ctx = appContext() ?: return@withContext "应用上下文未就绪，稍后再试"
@@ -4513,6 +4569,8 @@ object HyperCarRepo {
                 log("$bindTrace phase=bind result=$bindResult")
                 if (bindResult != "already_bound" && bindResult != "ok") {
                     pendingExtraWifiWake?.takeIf { it.wake.network == reuse }?.let(::releaseExtraWifiWake)
+                    resetRefusedHotspot("reused_network", reuse.networkHandle, endpoint.ssid)
+                    captureWifiBindSystemLog(context, reuse)
                     return null
                 }
                 if (retryTarget != null && endpoint.bluetoothHotspot?.peer.equals(retryTarget.peer, true))
@@ -4639,15 +4697,22 @@ object HyperCarRepo {
                 else -> null
             }
             log("WIFI-BIND: attempt=$attempt handle=${effective?.networkHandle} source=$source phase=verify result=${verificationFailure ?: "ok"}")
+            val verifiedOnly = effective != null && capabilities != null && verificationFailure == null
             if (effective == null || capabilities == null || verificationFailure != null ||
                 !joiner.bindProcess(effective, verifiedSystemHotspot = effective == matchingAfterScan, attempt = attempt)) {
                 pendingExtraWifiWake?.takeIf { it.wake.network == effective }?.let(::releaseExtraWifiWake)
-                val association = joiner.release(keepConnected = apMatches && profileMatches)
-                if (association != null) {
-                    joinedNetwork = association
-                    joinedSsid = ssid
-                    log("WIFI: 本轮业务入网未完成，保留系统已建立的车机热点连接")
-                } else wifiJoiner = null
+                if (verifiedOnly) {
+                    // 网络本身已验证可用，只是系统拒绝把进程绑上去：彻底重置，别让下一轮复用同一网络。
+                    resetRefusedHotspot("join_result", effective?.networkHandle ?: 0L, ssid)
+                    effective?.let { captureWifiBindSystemLog(context, it) }
+                } else {
+                    val association = joiner.release(keepConnected = apMatches && profileMatches)
+                    if (association != null) {
+                        joinedNetwork = association
+                        joinedSsid = ssid
+                        log("WIFI: 本轮业务入网未完成，保留系统已建立的车机热点连接")
+                    } else wifiJoiner = null
+                }
                 log("WIFI: 没有匹配本车且可绑定的有效网络，停止本轮入网")
                 return null
             }
@@ -5809,6 +5874,14 @@ object HyperCarRepo {
                         expectedEngine = callbackOwner, reason = detail, endOldRfcomm = endOldRfcomm, lossNetwork = engineNetwork)
                 }
                 "stopping" -> { /* runDisconnect 内处理 */ }
+                // 车机侧换了一套 AirPlay 身份：核心层已归档旧记录并按新身份重新配对。
+                // 只在本次连接上提示，不改变链路状态（此时协商仍在继续）。
+                "pairing_rotated" -> {
+                    log("PAIRING: $detail")
+                    _snapshots.update { s ->
+                        if (s.connectionAttemptId == losses.attempt) s.copy(pairingRotation = detail) else s
+                    }
+                }
             }
         }
 

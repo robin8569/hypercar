@@ -430,4 +430,7 @@
     <string name="phone_feedback_device_summary">"%1$s（device=%2$s%3$s）｜Android %4$s（SDK %5$d）｜系统版本 %6$s%7$s"</string>
     <string name="phone_feedback_environment_summary">"HyperCar %1$s｜%2$s"</string>
     <string name="phone_feedback_target">"目标车机：%1$s（档案 %2$s）"</string>
+    <string name="phone_pairing_rotation_title">"车机身份已重置"</string>
+    <string name="phone_pairing_rotation_body">"车机重启后重新生成了 AirPlay 身份，本机旧配对记录已失效。已自动按新身份重新配对并归档旧记录，无需再手动清除配对。"</string>
+    <string name="phone_pairing_rotation_dismiss">"知道了"</string>
 </resources>
