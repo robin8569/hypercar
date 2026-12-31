@@ -45,7 +45,7 @@
       "aliases": ["iDrive 6"],
       "label": "BMW ID6",
       "model": "NBT Evo",
-      "notes": "按 NBT Evo 的声明协商音频，音频与主屏就绪后激活会话。",
+      "notes": "按 NBT Evo 的声明协商音频，音频与主屏就绪后激活会话。蓝牙连上后由 ID6 专用 probe 主动敲门重连，不再久等车机邀请。",
       "verified": true,
       "sendCarPlayAvailability": true,
       "openEaSessions": false,
