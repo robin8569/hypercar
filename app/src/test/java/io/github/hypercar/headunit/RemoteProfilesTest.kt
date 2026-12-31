@@ -292,7 +292,7 @@ class RemoteProfilesTest {
     }
 
     @Test fun corsairFlagsCannotEnableLinkedDialOrHfpExceptionsForOtherProfiles() {
-        for (id in listOf("bmw_id85", "bmw_id6", "bmw_id9", "lincoln_generic", "generic", "third_party")) {
+        for (id in listOf("bmw_id85", "bmw_id9", "lincoln_generic", "generic", "third_party")) {
             val profile = RemoteProfiles.parse("""[{"id":"$id","allowOutboundIap2":false,
                 "keepCallAudioProfile":true,"dialOnCarBluetoothLink":true}]""").single()
             assertFalse(id, profile.dialOnCarBluetoothLink)

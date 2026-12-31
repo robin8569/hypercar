@@ -39,7 +39,7 @@
     <string name="profile_bmw_id85_brand_name">宝马 BMW</string>
     <string name="profile_bmw_id85_notes">由车机发起无线 CarPlay，按 MGU 流程从蓝牙交接到 Wi-Fi。</string>
     <string name="profile_bmw_id85_pairing_hint">在 iDrive 打开「移动设备 → 连接新设备」，选择手机名称并按提示确认。</string>
-    <string name="profile_bmw_id6_notes">按 NBT Evo 的声明协商音频，音频与主屏就绪后激活会话。</string>
+    <string name="profile_bmw_id6_notes">按 NBT Evo 的声明协商音频，音频与主屏就绪后激活会话。蓝牙连上后由 ID6 专用 probe 主动敲门重连，不再久等车机邀请。</string>
     <string name="profile_bmw_id6_pairing_hint">适用于 NBT Evo，先在车机确认 Apple CarPlay 授权；MGU 和 IDC23 请使用各自配置。</string>
     <string name="profile_bmw_id9_model">IDC23（ID9）</string>
     <string name="profile_bmw_id9_notes">支持 IPv6 端点，主屏与 HID 就绪后激活会话。</string>
